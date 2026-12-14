@@ -501,6 +501,20 @@ pub async fn has_replacement(track_id: &str) -> bool {
     get_replacement(track_id).await.is_some()
 }
 
+/// Replaces `duration_ms` on Yandex search results with the uncensored track duration from `FkCensorData` when available.
+pub async fn apply_replacement_durations(tracks: &mut [YandexTrackInfo]) {
+    let Some(index) = get_or_refresh_index().await else {
+        return;
+    };
+    for track in tracks {
+        if let Some(entry) = index.tracks.get(&track.id) {
+            if let Some(ms) = entry.duration_ms.filter(|&d| d > 0) {
+                track.duration_ms = Some(ms);
+            }
+        }
+    }
+}
+
 fn normalize_search_text(s: &str) -> String {
     let mapped: String = s
         .to_lowercase()
@@ -838,6 +852,33 @@ mod tests {
         let hits = search_in_index(&index, "Artist One Deleted", 10);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, "111");
+    }
+
+    #[test]
+    fn test_apply_replacement_duration_from_index() {
+        let json = serde_json::json!({
+            "sources": [{
+                "tracksStorages": [{
+                    "urlTemplate": "raw.githubusercontent.com/fcensor-data/FkCensorData_03/refs/heads/main/tracks/%%",
+                    "trackIds": [{"id": 53582341, "durationMs": 255138}]
+                }]
+            }]
+        });
+        let index = parse_list_v2(&json);
+        let mut tracks = vec![YandexTrackInfo {
+            id: "53582341".to_string(),
+            title: "Doggystyle".to_string(),
+            version: None,
+            artists: vec!["YUNG TRAPPA".to_string()],
+            duration_ms: Some(221100),
+            cover_uri: None,
+        }];
+        if let Some(entry) = index.tracks.get(&tracks[0].id) {
+            if let Some(ms) = entry.duration_ms.filter(|&d| d > 0) {
+                tracks[0].duration_ms = Some(ms);
+            }
+        }
+        assert_eq!(tracks[0].duration_ms, Some(255138));
     }
 
     #[test]

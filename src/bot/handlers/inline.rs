@@ -104,7 +104,7 @@ pub async fn handle_inline_query(
 
         match target {
             InlineTargetProvider::Yandex => {
-                if let Ok(tracks) = search_yandex_tracks(query_text, config.yandex_music_token.as_deref()).await {
+                if let Ok(tracks) = search_yandex_tracks(query_text, config.yandex_music_token.as_deref(), user_settings.ym_uncensored).await {
                     res.extend(format_yandex_results(&tracks, &cache, user_settings.inline_instant_cached, user_settings.ym_uncensored, bot_username, config.yandex_music_token.as_deref()).await);
                 }
             }
@@ -150,7 +150,7 @@ pub async fn handle_inline_query(
                     InlineProviderPreference::UseDefaultSearch => {
                         match user_settings.default_search {
                             DefaultSearchProvider::Yandex => {
-                                if let Ok(tracks) = search_yandex_tracks(query_text, config.yandex_music_token.as_deref()).await {
+                                if let Ok(tracks) = search_yandex_tracks(query_text, config.yandex_music_token.as_deref(), user_settings.ym_uncensored).await {
                                     res.extend(format_yandex_results(&tracks, &cache, user_settings.inline_instant_cached, user_settings.ym_uncensored, bot_username, config.yandex_music_token.as_deref()).await);
                                 }
                             }
@@ -167,7 +167,7 @@ pub async fn handle_inline_query(
                         }
                     }
                     InlineProviderPreference::Yandex => {
-                        if let Ok(tracks) = search_yandex_tracks(query_text, config.yandex_music_token.as_deref()).await {
+                        if let Ok(tracks) = search_yandex_tracks(query_text, config.yandex_music_token.as_deref(), user_settings.ym_uncensored).await {
                             res.extend(format_yandex_results(&tracks, &cache, user_settings.inline_instant_cached, user_settings.ym_uncensored, bot_username, config.yandex_music_token.as_deref()).await);
                         }
                     }
@@ -182,7 +182,7 @@ pub async fn handle_inline_query(
                         }
                     }
                     InlineProviderPreference::Mixed => {
-                        let ym_fut = search_yandex_tracks(query_text, config.yandex_music_token.as_deref());
+                        let ym_fut = search_yandex_tracks(query_text, config.yandex_music_token.as_deref(), user_settings.ym_uncensored);
                         let yt_fut = search_youtube_videos(query_text);
                         let (ym_res, yt_res) = tokio::join!(ym_fut, yt_fut);
 

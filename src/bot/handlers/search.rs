@@ -59,7 +59,14 @@ pub async fn handle_yandex_search(
         status_msg.id
     };
 
-    match search_yandex_tracks(query, config.yandex_music_token.as_deref()).await {
+    let user_settings = settings.get(user_id);
+    match search_yandex_tracks(
+        query,
+        config.yandex_music_token.as_deref(),
+        user_settings.ym_uncensored,
+    )
+    .await
+    {
         Ok(tracks) if tracks.is_empty() => {
             let search_id = cache.store_search_query(query.to_string());
             let _ = bot

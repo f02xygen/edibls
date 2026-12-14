@@ -164,16 +164,25 @@ fn get_search_cache() -> &'static RwLock<HashMap<String, SearchCacheEntry>> {
 pub async fn search_yandex_tracks(
     query: &str,
     token: Option<&str>,
+    ym_uncensored: bool,
 ) -> Result<Vec<YandexTrackInfo>> {
     let normalized = query.trim().to_lowercase();
     let now = Instant::now();
 
-    if let Ok(guard) = get_search_cache().read() {
-        if let Some(entry) = guard.get(&normalized) {
-            if entry.expires_at > now {
-                return Ok(entry.results.clone());
-            }
+    let cached_hit = if let Ok(guard) = get_search_cache().read() {
+        guard
+            .get(&normalized)
+            .filter(|entry| entry.expires_at > now)
+            .map(|entry| entry.results.clone())
+    } else {
+        None
+    };
+
+    if let Some(mut results) = cached_hit {
+        if ym_uncensored {
+            crate::providers::fcensor::apply_replacement_durations(&mut results).await;
         }
+        return Ok(results);
     }
 
     let client = ym_http_client();
@@ -272,7 +281,7 @@ pub async fn search_yandex_tracks(
         }
     }
 
-    let filtered = filter_and_dedup_tracks(query, tracks);
+    let mut filtered = filter_and_dedup_tracks(query, tracks);
 
     if let Ok(mut guard) = get_search_cache().write() {
         if guard.len() > 1000 {
@@ -285,6 +294,10 @@ pub async fn search_yandex_tracks(
                 expires_at: now + Duration::from_secs(300),
             },
         );
+    }
+
+    if ym_uncensored {
+        crate::providers::fcensor::apply_replacement_durations(&mut filtered).await;
     }
 
     Ok(filtered)

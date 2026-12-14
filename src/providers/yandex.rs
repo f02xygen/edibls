@@ -108,11 +108,25 @@ struct RawYandexTrack {
     cover_uri: Option<String>,
     #[serde(default)]
     artists: Vec<RawYandexArtist>,
+    #[serde(default)]
+    albums: Vec<RawYandexAlbum>,
 }
 
 #[derive(Deserialize)]
 struct RawYandexArtist {
     name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawYandexAlbum {
+    #[serde(rename = "coverUri")]
+    cover_uri: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TracksByIdResponse {
+    #[serde(default)]
+    result: Vec<RawYandexTrack>,
 }
 
 /// Checks if the URL belongs to Yandex Music service
@@ -288,6 +302,63 @@ pub async fn search_yandex_tracks(
     }
 
     Ok(filtered)
+}
+
+fn parse_raw_yandex_track(raw: RawYandexTrack) -> Option<YandexTrackInfo> {
+    let id = match &raw.id {
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::String(s) if !s.is_empty() => s.clone(),
+        _ => return None,
+    };
+    let title = raw.title.filter(|t| !t.trim().is_empty())?;
+    let artists: Vec<String> = raw
+        .artists
+        .into_iter()
+        .filter_map(|a| a.name)
+        .filter(|n| !n.trim().is_empty())
+        .collect();
+    let cover_uri = raw
+        .cover_uri
+        .filter(|c| !c.trim().is_empty())
+        .or_else(|| {
+            raw.albums
+                .into_iter()
+                .filter_map(|a| a.cover_uri)
+                .find(|c| !c.trim().is_empty())
+        });
+
+    Some(YandexTrackInfo {
+        id,
+        title,
+        version: raw.version,
+        artists,
+        duration_ms: raw.duration_ms,
+        cover_uri,
+    })
+}
+
+/// Fetches metadata (title, artists, duration, cover) for a single track from Yandex Music API.
+pub async fn fetch_track_metadata(track_id: &str, token: Option<&str>) -> Option<YandexTrackInfo> {
+    let client = ym_http_client();
+    let url = format!("https://api.music.yandex.net/tracks/{track_id}");
+    let mut req = client
+        .get(&url)
+        .header("X-Yandex-Music-Client", "YandexMusicAndroid/24023621")
+        .header("Accept-Language", "ru")
+        .header("User-Agent", "Yandex-Music-API");
+
+    if let Some(t) = token.filter(|s| !s.trim().is_empty()) {
+        req = req.header("Authorization", format!("OAuth {t}"));
+    }
+
+    let resp = req.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+
+    let parsed: TracksByIdResponse = resp.json().await.ok()?;
+    let raw = parsed.result.into_iter().next()?;
+    parse_raw_yandex_track(raw)
 }
 
 pub fn extract_xml_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
@@ -753,6 +824,28 @@ mod tests {
         assert_eq!(
             extract_yandex_track_id("https://www.youtube.com/watch?v=123"),
             None
+        );
+    }
+
+    #[test]
+    fn test_parse_raw_yandex_track_falls_back_to_album_cover() {
+        let json = r#"{
+            "result": [{
+                "id": "53582341",
+                "title": "Doggystyle",
+                "durationMs": 221100,
+                "artists": [{"name": "YUNG TRAPPA"}, {"name": "ЛСП"}],
+                "albums": [{"id": 7668845, "coverUri": "avatars.yandex.net/get-music-content/1/2/%%"}]
+            }]
+        }"#;
+        let parsed: TracksByIdResponse = serde_json::from_str(json).unwrap();
+        let info = parse_raw_yandex_track(parsed.result.into_iter().next().unwrap()).unwrap();
+        assert_eq!(info.id, "53582341");
+        assert_eq!(info.title, "Doggystyle");
+        assert_eq!(info.artists, vec!["YUNG TRAPPA", "ЛСП"]);
+        assert_eq!(
+            info.cover_uri.as_deref(),
+            Some("avatars.yandex.net/get-music-content/1/2/%%")
         );
     }
 }

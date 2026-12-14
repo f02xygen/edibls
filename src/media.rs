@@ -274,9 +274,18 @@ pub async fn fetch_media(
             None
         };
 
+        let ym_token = config.yandex_music_token.as_deref();
+
         if ym_uncensored {
             if let Some(ref entry) = fcensor_entry {
-                match crate::providers::fcensor::download_fcensor_track(entry, temp_dir, progress).await {
+                match crate::providers::fcensor::download_fcensor_track(
+                    entry,
+                    ym_token,
+                    temp_dir,
+                    progress,
+                )
+                .await
+                {
                     Ok(track) => {
                         let tracks = transform_audio_track(track, time_range, speed, temp_dir).await?;
                         return Ok(MediaOutput::Audio(tracks));
@@ -292,7 +301,7 @@ pub async fn fetch_media(
             }
         }
 
-        let files = match config.yandex_music_token.as_deref() {
+        let files = match ym_token {
             Some(token) => match download_yandex_track(url, token, ym_quality, temp_dir, config, progress).await {
                 Ok(f) => f,
                 Err(ym_err) => {
@@ -302,8 +311,13 @@ pub async fn fetch_media(
                             ym_err,
                             entry.track_id
                         );
-                        if let Ok(track) =
-                            crate::providers::fcensor::download_fcensor_track(entry, temp_dir, progress).await
+                        if let Ok(track) = crate::providers::fcensor::download_fcensor_track(
+                            entry,
+                            ym_token,
+                            temp_dir,
+                            progress,
+                        )
+                        .await
                         {
                             let tracks = transform_audio_track(track, time_range, speed, temp_dir).await?;
                             return Ok(MediaOutput::Audio(tracks));
@@ -314,7 +328,14 @@ pub async fn fetch_media(
             },
             None => {
                 if let Some(ref entry) = fcensor_entry {
-                    match crate::providers::fcensor::download_fcensor_track(entry, temp_dir, progress).await {
+                    match crate::providers::fcensor::download_fcensor_track(
+                        entry,
+                        None,
+                        temp_dir,
+                        progress,
+                    )
+                    .await
+                    {
                         Ok(track) => {
                             let tracks = transform_audio_track(track, time_range, speed, temp_dir).await?;
                             return Ok(MediaOutput::Audio(tracks));

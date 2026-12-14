@@ -819,18 +819,19 @@ pub async fn process_and_send_media(
                         .await;
                 }
 
+                let ext = track
+                    .path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("mp3");
+                let custom_name = match (&track.performer, &track.title) {
+                    (Some(p), Some(t)) => Some(format!("{p} - {t}.{ext}")),
+                    (None, Some(t)) => Some(format!("{t}.{ext}")),
+                    _ => None,
+                };
+
                 if opts.send_as_document {
                     let mut input_file = InputFile::file(&track.path);
-                    let ext = track
-                        .path
-                        .extension()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("mp3");
-                    let custom_name = match (&track.performer, &track.title) {
-                        (Some(p), Some(t)) => Some(format!("{p} - {t}.{ext}")),
-                        (None, Some(t)) => Some(format!("{t}.{ext}")),
-                        _ => None,
-                    };
                     if let Some(name) = custom_name {
                         input_file = input_file.file_name(name);
                     }
@@ -886,7 +887,10 @@ pub async fn process_and_send_media(
                     let send_audio_fut = async {
                         let mut attempts = 0;
                         loop {
-                            let input_file = InputFile::file(&track.path);
+                            let mut input_file = InputFile::file(&track.path);
+                            if let Some(ref name) = custom_name {
+                                input_file = input_file.file_name(name.clone());
+                            }
                             let mut request = bot
                                 .send_audio(chat_id, input_file)
                                 .reply_markup(reply_markup.clone());

@@ -597,19 +597,30 @@ fn detect_audio_extension(header: &[u8]) -> &'static str {
     }
 }
 
-/// Downloads a replacement audio track from `FkCensorData` and enriches missing tags/cover.
+/// Downloads a replacement audio track from `FkCensorData` and enriches missing tags/cover
+/// from `list_v2.json` and public Yandex Music API metadata.
 pub async fn download_fcensor_track(
     entry: &FcensorTrack,
+    ym_token: Option<&str>,
     output_dir: &Path,
     progress: &Arc<AtomicU8>,
 ) -> Result<AudioTrack> {
     let client = fcensor_http_client();
     progress.store(15, Ordering::Relaxed);
 
-    let resp = client
-        .get(&entry.audio_url)
-        .send()
-        .await
+    let needs_ym_meta = entry.title.is_none() || entry.artists.is_empty() || entry.cover_uri.is_none();
+    let ym_meta_fut = async {
+        if needs_ym_meta {
+            crate::providers::yandex::fetch_track_metadata(&entry.track_id, ym_token).await
+        } else {
+            None
+        }
+    };
+
+    let audio_req_fut = client.get(&entry.audio_url).send();
+    let (resp_res, ym_meta) = tokio::join!(audio_req_fut, ym_meta_fut);
+
+    let resp = resp_res
         .with_context(|| format!("Failed to request FkCensorData track {}", entry.track_id))?
         .error_for_status()
         .with_context(|| format!("FkCensorData returned error status for track {}", entry.track_id))?;
@@ -664,27 +675,51 @@ pub async fn download_fcensor_track(
         .await
         .context("Failed to join audio metadata task")?;
 
+    let fallback_title = entry
+        .title
+        .as_deref()
+        .zip(entry.version.as_deref())
+        .filter(|(_, v)| !v.is_empty())
+        .map(|(t, v)| format!("{t} ({v})"))
+        .or_else(|| entry.title.clone())
+        .or_else(|| {
+            ym_meta.as_ref().map(|m| match &m.version {
+                Some(v) if !v.trim().is_empty() => format!("{} ({})", m.title, v.trim()),
+                _ => m.title.clone(),
+            })
+        });
+
     if audio_track.title.is_none() {
-        audio_track.title = match (&entry.title, &entry.version) {
-            (Some(t), Some(v)) if !v.is_empty() => Some(format!("{t} ({v})")),
-            (Some(t), _) => Some(t.clone()),
-            _ => None,
-        };
+        audio_track.title = fallback_title;
     }
 
-    if audio_track.performer.is_none() && !entry.artists.is_empty() {
-        audio_track.performer = Some(entry.artists.join(", "));
+    if audio_track.performer.is_none() {
+        if !entry.artists.is_empty() {
+            audio_track.performer = Some(entry.artists.join(", "));
+        } else if let Some(ref m) = ym_meta {
+            if !m.artists.is_empty() {
+                audio_track.performer = Some(m.artists.join(", "));
+            }
+        }
     }
 
     if audio_track.duration_secs.is_none() {
         audio_track.duration_secs = entry
             .duration_ms
+            .or_else(|| ym_meta.as_ref().and_then(|m| m.duration_ms))
             .filter(|&ms| ms > 0)
             .map(|ms| (ms / 1000) as u32);
     }
 
     if audio_track.cover_path.is_none() {
-        if let Some(cover_url) = entry.cover_url() {
+        let cover_url_opt = entry.cover_url().or_else(|| {
+            ym_meta
+                .as_ref()
+                .and_then(|m| m.cover_url())
+                .map(|u| u.replace("200x200", "300x300"))
+        });
+
+        if let Some(cover_url) = cover_url_opt {
             let cover_dest = final_path.with_extension("jpg");
             if let Ok(cover_resp) = client.get(&cover_url).send().await {
                 if cover_resp.status().is_success() {

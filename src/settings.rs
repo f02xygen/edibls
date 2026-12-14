@@ -27,28 +27,6 @@ pub enum DefaultSearchProvider {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum InlineProviderPreference {
-    #[default]
-    UseDefaultSearch,
-    Yandex,
-    SoundCloud,
-    YouTube,
-    Mixed,
-}
-
-impl InlineProviderPreference {
-    pub fn label(&self) -> &'static str {
-        match self {
-            InlineProviderPreference::UseDefaultSearch => "Как в поиске (Авто) 🔄",
-            InlineProviderPreference::Yandex => "Яндекс Музыка 🎶",
-            InlineProviderPreference::SoundCloud => "SoundCloud ☁️",
-            InlineProviderPreference::YouTube => "YouTube 🎬",
-            InlineProviderPreference::Mixed => "Мульти-поиск 🔀",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum SpeedPreference {
     #[default]
     Normal,     // 1.0x
@@ -105,12 +83,6 @@ pub struct UserSettings {
     pub default_search: DefaultSearchProvider,
     #[serde(default)]
     pub default_speed: SpeedPreference,
-    #[serde(default)]
-    pub inline_provider: InlineProviderPreference,
-    #[serde(default = "default_true")]
-    pub inline_instant_cached: bool, // Instant cached delivery (Audio/Video file)
-    #[serde(default)]
-    pub inline_allow_nsfw: bool, // Allow 18+ content in inline mode
     #[serde(default = "default_true")]
     pub ym_uncensored: bool, // Use FkCensorData uncensored/restored versions for Yandex Music
 }
@@ -124,9 +96,6 @@ impl Default for UserSettings {
             send_as_document: false,
             default_search: DefaultSearchProvider::default(),
             default_speed: SpeedPreference::default(),
-            inline_provider: InlineProviderPreference::default(),
-            inline_instant_cached: true,
-            inline_allow_nsfw: false,
             ym_uncensored: true,
         }
     }
@@ -163,156 +132,79 @@ impl UserSettingsStore {
     }
 
     pub fn get(&self, user_id: UserId) -> UserSettings {
-        let guard = self.inner.lock().unwrap();
+        let guard = self.lock_state();
         guard.get(&user_id.0).copied().unwrap_or_default()
     }
 
-    #[allow(dead_code)]
-    pub fn set_quality(&self, user_id: UserId, quality: QualityPreference) -> UserSettings {
-        let mut guard = self.inner.lock().unwrap();
-        let entry = guard.entry(user_id.0).or_default();
-        entry.quality = quality;
-        let updated = *entry;
-        drop(guard);
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, HashMap<u64, UserSettings>> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn update(&self, user_id: UserId, f: impl FnOnce(&mut UserSettings)) -> UserSettings {
+        let updated = {
+            let mut guard = self.lock_state();
+            let entry = guard.entry(user_id.0).or_default();
+            f(entry);
+            *entry
+        };
         self.save();
         updated
     }
 
     pub fn toggle_quality(&self, user_id: UserId) -> UserSettings {
-        let mut guard = self.inner.lock().unwrap();
-        let entry = guard.entry(user_id.0).or_default();
-        entry.quality = match entry.quality {
-            QualityPreference::AutoBest => QualityPreference::AskEveryTime,
-            QualityPreference::AskEveryTime => QualityPreference::AutoBest,
-        };
-        let updated = *entry;
-        drop(guard);
-        self.save();
-        updated
+        self.update(user_id, |s| {
+            s.quality = match s.quality {
+                QualityPreference::AutoBest => QualityPreference::AskEveryTime,
+                QualityPreference::AskEveryTime => QualityPreference::AutoBest,
+            };
+        })
     }
 
     pub fn toggle_audio_only(&self, user_id: UserId) -> UserSettings {
-        let mut guard = self.inner.lock().unwrap();
-        let entry = guard.entry(user_id.0).or_default();
-        entry.audio_only = !entry.audio_only;
-        let updated = *entry;
-        drop(guard);
-        self.save();
-        updated
-    }
-
-    #[allow(dead_code)]
-    pub fn set_ym_quality(&self, user_id: UserId, ym_quality: YandexQualityPreference) -> UserSettings {
-        let mut guard = self.inner.lock().unwrap();
-        let entry = guard.entry(user_id.0).or_default();
-        entry.ym_quality = ym_quality;
-        let updated = *entry;
-        drop(guard);
-        self.save();
-        updated
+        self.update(user_id, |s| s.audio_only = !s.audio_only)
     }
 
     pub fn toggle_ym_quality(&self, user_id: UserId) -> UserSettings {
-        let mut guard = self.inner.lock().unwrap();
-        let entry = guard.entry(user_id.0).or_default();
-        entry.ym_quality = match entry.ym_quality {
-            YandexQualityPreference::Optimal => YandexQualityPreference::Lossless,
-            YandexQualityPreference::Lossless => YandexQualityPreference::Optimal,
-        };
-        let updated = *entry;
-        drop(guard);
-        self.save();
-        updated
+        self.update(user_id, |s| {
+            s.ym_quality = match s.ym_quality {
+                YandexQualityPreference::Optimal => YandexQualityPreference::Lossless,
+                YandexQualityPreference::Lossless => YandexQualityPreference::Optimal,
+            };
+        })
     }
 
     pub fn toggle_send_as_document(&self, user_id: UserId) -> UserSettings {
-        let mut guard = self.inner.lock().unwrap();
-        let entry = guard.entry(user_id.0).or_default();
-        entry.send_as_document = !entry.send_as_document;
-        let updated = *entry;
-        drop(guard);
-        self.save();
-        updated
+        self.update(user_id, |s| s.send_as_document = !s.send_as_document)
     }
 
     pub fn toggle_default_search(&self, user_id: UserId) -> UserSettings {
-        let mut guard = self.inner.lock().unwrap();
-        let entry = guard.entry(user_id.0).or_default();
-        entry.default_search = match entry.default_search {
-            DefaultSearchProvider::Yandex => DefaultSearchProvider::SoundCloud,
-            DefaultSearchProvider::SoundCloud => DefaultSearchProvider::YouTube,
-            DefaultSearchProvider::YouTube => DefaultSearchProvider::Yandex,
-        };
-        let updated = *entry;
-        drop(guard);
-        self.save();
-        updated
+        self.update(user_id, |s| {
+            s.default_search = match s.default_search {
+                DefaultSearchProvider::Yandex => DefaultSearchProvider::SoundCloud,
+                DefaultSearchProvider::SoundCloud => DefaultSearchProvider::YouTube,
+                DefaultSearchProvider::YouTube => DefaultSearchProvider::Yandex,
+            };
+        })
     }
 
     pub fn toggle_speed(&self, user_id: UserId) -> UserSettings {
-        let mut guard = self.inner.lock().unwrap();
-        let entry = guard.entry(user_id.0).or_default();
-        entry.default_speed = match entry.default_speed {
-            SpeedPreference::Normal => SpeedPreference::Faster125,
-            SpeedPreference::Faster125 => SpeedPreference::Faster15,
-            SpeedPreference::Faster15 => SpeedPreference::Faster20,
-            SpeedPreference::Faster20 => SpeedPreference::Slower075,
-            SpeedPreference::Slower075 => SpeedPreference::Normal,
-        };
-        let updated = *entry;
-        drop(guard);
-        self.save();
-        updated
-    }
-
-    pub fn toggle_inline_provider(&self, user_id: UserId) -> UserSettings {
-        let mut guard = self.inner.lock().unwrap();
-        let entry = guard.entry(user_id.0).or_default();
-        entry.inline_provider = match entry.inline_provider {
-            InlineProviderPreference::UseDefaultSearch => InlineProviderPreference::Yandex,
-            InlineProviderPreference::Yandex => InlineProviderPreference::SoundCloud,
-            InlineProviderPreference::SoundCloud => InlineProviderPreference::YouTube,
-            InlineProviderPreference::YouTube => InlineProviderPreference::Mixed,
-            InlineProviderPreference::Mixed => InlineProviderPreference::UseDefaultSearch,
-        };
-        let updated = *entry;
-        drop(guard);
-        self.save();
-        updated
-    }
-
-    pub fn toggle_inline_instant_cached(&self, user_id: UserId) -> UserSettings {
-        let mut guard = self.inner.lock().unwrap();
-        let entry = guard.entry(user_id.0).or_default();
-        entry.inline_instant_cached = !entry.inline_instant_cached;
-        let updated = *entry;
-        drop(guard);
-        self.save();
-        updated
-    }
-
-    pub fn toggle_inline_allow_nsfw(&self, user_id: UserId) -> UserSettings {
-        let mut guard = self.inner.lock().unwrap();
-        let entry = guard.entry(user_id.0).or_default();
-        entry.inline_allow_nsfw = !entry.inline_allow_nsfw;
-        let updated = *entry;
-        drop(guard);
-        self.save();
-        updated
+        self.update(user_id, |s| {
+            s.default_speed = match s.default_speed {
+                SpeedPreference::Normal => SpeedPreference::Faster125,
+                SpeedPreference::Faster125 => SpeedPreference::Faster15,
+                SpeedPreference::Faster15 => SpeedPreference::Faster20,
+                SpeedPreference::Faster20 => SpeedPreference::Slower075,
+                SpeedPreference::Slower075 => SpeedPreference::Normal,
+            };
+        })
     }
 
     pub fn toggle_ym_uncensored(&self, user_id: UserId) -> UserSettings {
-        let mut guard = self.inner.lock().unwrap();
-        let entry = guard.entry(user_id.0).or_default();
-        entry.ym_uncensored = !entry.ym_uncensored;
-        let updated = *entry;
-        drop(guard);
-        self.save();
-        updated
+        self.update(user_id, |s| s.ym_uncensored = !s.ym_uncensored)
     }
 
     fn save(&self) {
-        let guard = self.inner.lock().unwrap();
+        let guard = self.lock_state();
         match serde_json::to_string_pretty(&*guard) {
             Ok(json) => {
                 if let Some(parent) = self.storage_path.parent() {
@@ -350,9 +242,6 @@ mod tests {
             send_as_document: false,
             default_search: DefaultSearchProvider::Yandex,
             default_speed: SpeedPreference::Normal,
-            inline_provider: InlineProviderPreference::UseDefaultSearch,
-            inline_instant_cached: true,
-            inline_allow_nsfw: false,
             ym_uncensored: true,
         });
 
@@ -379,15 +268,6 @@ mod tests {
         let updated_spd = store.toggle_speed(uid);
         assert_eq!(updated_spd.default_speed, SpeedPreference::Faster125);
 
-        let updated_inline_prov = store.toggle_inline_provider(uid);
-        assert_eq!(updated_inline_prov.inline_provider, InlineProviderPreference::Yandex);
-
-        let updated_instant = store.toggle_inline_instant_cached(uid);
-        assert!(!updated_instant.inline_instant_cached);
-
-        let updated_nsfw = store.toggle_inline_allow_nsfw(uid);
-        assert!(updated_nsfw.inline_allow_nsfw);
-
         let updated_uncensored = store.toggle_ym_uncensored(uid);
         assert!(!updated_uncensored.ym_uncensored);
 
@@ -399,9 +279,6 @@ mod tests {
         assert_eq!(reloaded.get(uid).send_as_document, true);
         assert_eq!(reloaded.get(uid).default_search, DefaultSearchProvider::YouTube);
         assert_eq!(reloaded.get(uid).default_speed, SpeedPreference::Faster125);
-        assert_eq!(reloaded.get(uid).inline_provider, InlineProviderPreference::Yandex);
-        assert_eq!(reloaded.get(uid).inline_instant_cached, false);
-        assert_eq!(reloaded.get(uid).inline_allow_nsfw, true);
         assert_eq!(reloaded.get(uid).ym_uncensored, false);
     }
 }

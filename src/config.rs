@@ -10,10 +10,16 @@ pub struct Config {
     pub youtube_pot_url: Option<String>,
     pub yandex_downloader_bin: PathBuf,
     pub telegram_api_url: Option<String>,
+    pub telegram_api_id: String,
+    pub telegram_api_hash: String,
     pub max_filesize_mb: u64,
     pub max_duration_secs: u64,
+    pub has_explicit_max_filesize: bool,
+    pub has_explicit_max_duration: bool,
     pub settings_path: PathBuf,
     pub cache_path: PathBuf,
+    pub fcensor_enabled: bool,
+    pub fcensor_list_url: Option<String>,
 }
 
 impl Config {
@@ -69,15 +75,29 @@ impl Config {
             .ok()
             .filter(|s| !s.trim().is_empty());
 
-        let max_filesize_mb = env::var("MAX_FILESIZE_MB")
+        let telegram_api_id = env::var("TELEGRAM_API_ID")
             .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(if telegram_api_url.is_some() { 2000 } else { 49 });
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "2040".to_string());
 
-        let max_duration_secs = env::var("MAX_DURATION_SECS")
+        let telegram_api_hash = env::var("TELEGRAM_API_HASH")
             .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(if telegram_api_url.is_some() { 7200 } else { 1200 });
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "b18441a1ff607e10a989891a5462e627".to_string());
+
+        let explicit_filesize = env::var("MAX_FILESIZE_MB")
+            .ok()
+            .and_then(|s| s.parse().ok());
+        let has_explicit_max_filesize = explicit_filesize.is_some();
+        let max_filesize_mb =
+            explicit_filesize.unwrap_or(if telegram_api_url.is_some() { 2000 } else { 49 });
+
+        let explicit_duration = env::var("MAX_DURATION_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok());
+        let has_explicit_max_duration = explicit_duration.is_some();
+        let max_duration_secs =
+            explicit_duration.unwrap_or(if telegram_api_url.is_some() { 7200 } else { 1200 });
 
         let settings_path = env::var("SETTINGS_PATH")
             .map(PathBuf::from)
@@ -87,6 +107,15 @@ impl Config {
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("cache.json"));
 
+        let fcensor_enabled = env::var("FCENSOR_ENABLED")
+            .map(|v| !matches!(v.trim().to_lowercase().as_str(), "0" | "false" | "no" | "off"))
+            .unwrap_or(true);
+
+        let fcensor_list_url = env::var("FCENSOR_LIST_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
         Self {
             teloxide_token,
             yandex_music_token,
@@ -95,10 +124,16 @@ impl Config {
             youtube_pot_url,
             yandex_downloader_bin,
             telegram_api_url,
+            telegram_api_id,
+            telegram_api_hash,
             max_filesize_mb,
             max_duration_secs,
+            has_explicit_max_filesize,
+            has_explicit_max_duration,
             settings_path,
             cache_path,
+            fcensor_enabled,
+            fcensor_list_url,
         }
     }
 }

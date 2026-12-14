@@ -5,6 +5,7 @@ use lofty::prelude::*;
 use lofty::probe::Probe;
 
 use crate::config::Config;
+use crate::error::MediaError;
 use crate::providers::yandex::{download_yandex_track, is_yandex_music_url};
 use crate::providers::ytdlp::download_media;
 
@@ -34,63 +35,12 @@ pub struct PhotoAlbum {
     pub title: Option<String>,
 }
 
-use teloxide::types::{FileId, Message};
+use teloxide::types::FileId;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceMedia {
     Video(FileId),
     Audio(FileId),
-}
-
-pub fn extract_source_media(msg: &Message) -> Option<SourceMedia> {
-    if let Some(v) = msg.video() {
-        return Some(SourceMedia::Video(v.file.id.clone()));
-    }
-    if let Some(vn) = msg.video_note() {
-        return Some(SourceMedia::Video(vn.file.id.clone()));
-    }
-    if let Some(a) = msg.audio() {
-        return Some(SourceMedia::Audio(a.file.id.clone()));
-    }
-    if let Some(vo) = msg.voice() {
-        return Some(SourceMedia::Audio(vo.file.id.clone()));
-    }
-    if let Some(doc) = msg.document() {
-        let is_audio = doc
-            .mime_type
-            .as_ref()
-            .map(|m| m.as_ref().starts_with("audio/"))
-            .unwrap_or(false)
-            || doc
-                .file_name
-                .as_ref()
-                .map(|n| {
-                    let lower = n.to_lowercase();
-                    lower.ends_with(".mp3")
-                        || lower.ends_with(".m4a")
-                        || lower.ends_with(".flac")
-                        || lower.ends_with(".wav")
-                        || lower.ends_with(".ogg")
-                })
-                .unwrap_or(false);
-
-        if is_audio {
-            return Some(SourceMedia::Audio(doc.file.id.clone()));
-        } else {
-            return Some(SourceMedia::Video(doc.file.id.clone()));
-        }
-    }
-    None
-}
-
-pub fn extract_source_media_recursive(msg: &Message) -> Option<SourceMedia> {
-    if let Some(src) = extract_source_media(msg) {
-        return Some(src);
-    }
-    if let Some(parent) = msg.reply_to_message() {
-        return extract_source_media_recursive(parent);
-    }
-    None
 }
 
 pub enum MediaOutput {
@@ -99,24 +49,8 @@ pub enum MediaOutput {
     Photos(PhotoAlbum),
 }
 
-#[allow(unused_imports)]
-pub use crate::parsing::{
-    extract_all_urls, extract_ph_search_query, extract_sc_search_query, extract_search_query,
-    extract_speed_modifier, extract_time_range, extract_url, extract_yt_search_query,
-    is_audio_request, parse_media_modifiers, parse_timestamp, TimeRange,
-};
-
-#[allow(dead_code)]
-pub fn parse_clip_fragment(url: &str) -> (String, Option<TimeRange>) {
-    let (base, tr, _, _) = parse_media_modifiers(url);
-    (base, tr)
-}
-
-#[allow(unused_imports)]
-pub use crate::ffmpeg::{
-    attach_subway_surfers, build_atempo_filter, extract_audio_from_video, find_subway_asset,
-    get_video_dimensions, has_audio_stream, probe_video_metadata, process_media_cut_or_speed,
-};
+use crate::ffmpeg::{probe_video_metadata, process_media_cut_or_speed};
+use crate::parsing::TimeRange;
 
 /// Reads audio tags and resizes the cover image to fit Telegram API restrictions (max 320x320).
 pub fn process_audio_metadata(file_path: &Path) -> AudioTrack {
@@ -186,47 +120,13 @@ async fn process_tracks_blocking(files: Vec<PathBuf>) -> Vec<AudioTrack> {
     .unwrap_or_default()
 }
 
-/// Formats a compact 10-block visual progress bar message.
-pub fn format_progress_bar(stage_label: &str, percent: u8) -> String {
-    let clamped = percent.min(100);
-    let filled = (usize::from(clamped) + 5) / 10;
-    let empty = 10usize.saturating_sub(filled);
-    let bar: String = std::iter::repeat('█')
-        .take(filled)
-        .chain(std::iter::repeat('░').take(empty))
-        .collect();
-    format!("{stage_label}: {clamped}%\n[{bar}]")
-}
-
-/// Reads total transmitted bytes (`tx_bytes`) across non-loopback network interfaces from `/proc/net/dev`.
-pub fn read_network_tx_bytes() -> u64 {
-    let Ok(content) = std::fs::read_to_string("/proc/net/dev") else {
-        return 0;
-    };
-    let mut total_tx = 0u64;
-    for line in content.lines().skip(2) {
-        let Some((iface, stats)) = line.split_once(':') else {
-            continue;
-        };
-        if iface.trim() == "lo" {
-            continue;
-        }
-        if let Some(tx_str) = stats.split_whitespace().nth(8) {
-            if let Ok(tx) = tx_str.parse::<u64>() {
-                total_tx = total_tx.saturating_add(tx);
-            }
-        }
-    }
-    total_tx
-}
-
 /// Applies time_range / speed transforms to a single downloaded `AudioTrack`, preserving fallback metadata.
 async fn transform_audio_track(
     track: AudioTrack,
     time_range: Option<&TimeRange>,
     speed: Option<f32>,
     temp_dir: &Path,
-) -> Result<Vec<AudioTrack>, String> {
+) -> Result<Vec<AudioTrack>, MediaError> {
     if time_range.is_some() || speed.map(|s| (s - 1.0).abs() > 0.01).unwrap_or(false) {
         let ext = track
             .path
@@ -265,7 +165,7 @@ pub async fn fetch_media(
     temp_dir: &Path,
     config: &Config,
     progress: &std::sync::Arc<std::sync::atomic::AtomicU8>,
-) -> Result<MediaOutput, String> {
+) -> Result<MediaOutput, MediaError> {
     if is_yandex_music_url(url) {
         let track_id_opt = crate::providers::yandex::extract_yandex_track_id(url);
         let fcensor_entry = if let Some(ref tid) = track_id_opt {
@@ -323,7 +223,7 @@ pub async fn fetch_media(
                             return Ok(MediaOutput::Audio(tracks));
                         }
                     }
-                    return Err(ym_err.to_string());
+                    return Err(MediaError::YandexMusic(ym_err.to_string()));
                 }
             },
             None => {
@@ -340,10 +240,10 @@ pub async fn fetch_media(
                             let tracks = transform_audio_track(track, time_range, speed, temp_dir).await?;
                             return Ok(MediaOutput::Audio(tracks));
                         }
-                        Err(e) => return Err(e.to_string()),
+                        Err(e) => return Err(MediaError::FkCensor(e.to_string())),
                     }
                 }
-                return Err("YANDEX_MUSIC_TOKEN не настроен в .env файле.".to_string());
+                return Err(MediaError::MissingYandexToken);
             }
         };
 
@@ -436,187 +336,6 @@ pub async fn fetch_media(
             duration_secs,
             thumbnail_path,
         }))
-    }
-}
-
-
-
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_extract_search_query_private_vs_group() {
-        assert_eq!(extract_search_query("Кино Кукушка", true), Some("Кино Кукушка"));
-        assert_eq!(extract_search_query("Кино Кукушка", false), None);
-    }
-
-    #[test]
-    fn test_extract_search_query_commands() {
-        assert_eq!(extract_search_query("/ym Кукушка", false), Some("Кукушка"));
-        assert_eq!(extract_search_query("/ym@edibls_bot Кино - Кукушка", false), Some("Кино - Кукушка"));
-        assert_eq!(extract_search_query("/audio Кукушка", true), Some("Кукушка"));
-        assert_eq!(extract_search_query("/audio https://youtu.be/abc", true), None);
-        assert_eq!(extract_search_query("/ym", true), None);
-        assert_eq!(extract_search_query("/ph test", true), None);
-    }
-
-    #[test]
-    fn test_extract_sc_search_query() {
-        assert_eq!(extract_sc_search_query("/sc marry me"), Some("marry me"));
-        assert_eq!(extract_sc_search_query("/sc@edibls_bot drake"), Some("drake"));
-        assert_eq!(extract_sc_search_query("/soundcloud test query"), Some("test query"));
-        assert_eq!(extract_sc_search_query("/sc"), None);
-        assert_eq!(extract_sc_search_query("/sc https://soundcloud.com/test"), None);
-        assert_eq!(extract_sc_search_query("just words"), None);
-    }
-
-    #[test]
-    fn test_extract_yt_search_query() {
-        assert_eq!(extract_yt_search_query("/yt rick astley"), Some("rick astley"));
-        assert_eq!(extract_yt_search_query("/yt@edibls_bot rick astley"), Some("rick astley"));
-        assert_eq!(extract_yt_search_query("/youtube rick astley"), Some("rick astley"));
-        assert_eq!(extract_yt_search_query("/yt"), None);
-        assert_eq!(extract_yt_search_query("/yt https://youtube.com/watch?v=123"), None);
-        assert_eq!(extract_yt_search_query("just words"), None);
-    }
-
-    #[test]
-    fn test_extract_ph_search_query() {
-        assert_eq!(extract_ph_search_query("/ph minecraft"), Some("minecraft"));
-        assert_eq!(extract_ph_search_query("/ph@edibls_bot blonde pov"), Some("blonde pov"));
-        assert_eq!(extract_ph_search_query("/pornhub test query"), Some("test query"));
-        assert_eq!(extract_ph_search_query("/ph"), None);
-        assert_eq!(extract_ph_search_query("/ph https://pornhub.com/view_video.php?viewkey=123"), None);
-        assert_eq!(extract_ph_search_query("just words"), None);
-    }
-
-    #[test]
-    fn test_is_audio_request() {
-        assert!(is_audio_request("https://youtube.com/watch?v=123", "/audio https://youtube.com/watch?v=123", false));
-        assert!(is_audio_request("https://music.yandex.ru/track/123", "https://music.yandex.ru/track/123", false));
-        assert!(is_audio_request("https://pornhub.com/view_video.php?viewkey=123", "https://pornhub.com/view_video.php?viewkey=123", true));
-        assert!(!is_audio_request("https://pornhub.com/view_video.php?viewkey=123", "https://pornhub.com/view_video.php?viewkey=123", false));
-    }
-
-    #[test]
-    fn test_format_progress_bar() {
-        assert_eq!(
-            format_progress_bar("📥 Скачивание", 0),
-            "📥 Скачивание: 0%\n[░░░░░░░░░░]"
-        );
-        assert_eq!(
-            format_progress_bar("📥 Скачивание", 50),
-            "📥 Скачивание: 50%\n[█████░░░░░]"
-        );
-        assert_eq!(
-            format_progress_bar("📤 Отправка", 36),
-            "📤 Отправка: 36%\n[████░░░░░░]"
-        );
-        assert_eq!(
-            format_progress_bar("📤 Отправка", 100),
-            "📤 Отправка: 100%\n[██████████]"
-        );
-    }
-
-    #[test]
-    fn test_parse_timestamp() {
-        assert_eq!(parse_timestamp("45"), Some(45));
-        assert_eq!(parse_timestamp("01:15"), Some(75));
-        assert_eq!(parse_timestamp("1:02:03"), Some(3723));
-        assert_eq!(parse_timestamp("invalid"), None);
-        assert_eq!(parse_timestamp("01:75"), None);
-    }
-
-    #[test]
-    fn test_extract_time_range() {
-        let r1 = extract_time_range("https://youtu.be/123 01:15-02:30").unwrap();
-        assert_eq!(r1.start_secs, 75);
-        assert_eq!(r1.end_secs, 150);
-
-        let r2 = extract_time_range("/clip https://youtu.be/123 1:00 - 2:00").unwrap();
-        assert_eq!(r2.start_secs, 60);
-        assert_eq!(r2.end_secs, 120);
-
-        let r3 = extract_time_range("https://youtu.be/123 00:01:15–00:02:30").unwrap();
-        assert_eq!(r3.start_secs, 75);
-        assert_eq!(r3.end_secs, 150);
-
-        assert!(extract_time_range("https://youtu.be/123").is_none());
-        assert!(extract_time_range("https://youtu.be/123 02:00-01:00").is_none());
-    }
-
-    #[test]
-    fn test_extract_all_urls() {
-        let text = "Check https://youtu.be/123 and https://vm.tiktok.com/456, plus http://site.com/789";
-        let urls = extract_all_urls(text);
-        assert_eq!(urls, vec!["https://youtu.be/123", "https://vm.tiktok.com/456", "http://site.com/789"]);
-
-        let dups = "https://youtu.be/123 text https://youtu.be/123";
-        assert_eq!(extract_all_urls(dups), vec!["https://youtu.be/123"]);
-
-        assert!(extract_all_urls("no links here").is_empty());
-    }
-
-    #[test]
-    fn test_find_subway_asset() {
-        let asset = find_subway_asset();
-        assert!(asset.is_some(), "assets/subway_surfers.mp4 should exist");
-    }
-
-    #[test]
-    fn test_extract_speed_modifier() {
-        assert_eq!(extract_speed_modifier("https://youtu.be/123 2x"), Some(2.0));
-        assert_eq!(extract_speed_modifier("https://youtu.be/123 1.5x"), Some(1.5));
-        assert_eq!(extract_speed_modifier("https://youtu.be/123 0.75x"), Some(0.75));
-        assert_eq!(extract_speed_modifier("/speed 2x https://youtu.be/123"), Some(2.0));
-        assert_eq!(extract_speed_modifier("/speed 1.25"), Some(1.25));
-        assert_eq!(extract_speed_modifier("https://youtu.be/123 1.0x"), None);
-        assert_eq!(extract_speed_modifier("https://youtu.be/123"), None);
-    }
-
-    #[test]
-    fn test_build_atempo_filter() {
-        assert_eq!(build_atempo_filter(1.5), "atempo=1.50");
-        assert_eq!(build_atempo_filter(2.0), "atempo=2.00");
-        assert_eq!(build_atempo_filter(0.75), "atempo=0.75");
-        assert_eq!(build_atempo_filter(3.0), "atempo=2.0,atempo=1.50");
-        assert_eq!(build_atempo_filter(0.25), "atempo=0.5,atempo=0.50");
-    }
-
-    #[test]
-    fn test_parse_media_modifiers() {
-        let (base, tr, spd, sub) = parse_media_modifiers("https://site.com/video#clip=10-30#speed=1.50#subway");
-        assert_eq!(base, "https://site.com/video");
-        assert_eq!(tr.unwrap().start_secs, 10);
-        assert_eq!(spd, Some(1.5));
-        assert!(sub);
-
-        let (base2, tr2, spd2, sub2) = parse_media_modifiers("https://site.com/video#speed=2.00");
-        assert_eq!(base2, "https://site.com/video");
-        assert!(tr2.is_none());
-        assert_eq!(spd2, Some(2.0));
-        assert!(!sub2);
-    }
-
-    #[test]
-    fn test_enhanced_time_range_formats() {
-        let r1 = extract_time_range("https://youtu.be/123 15-45").unwrap();
-        assert_eq!(r1.start_secs, 15);
-        assert_eq!(r1.end_secs, 45);
-
-        let r2 = extract_time_range("https://youtu.be/123 10..40").unwrap();
-        assert_eq!(r2.start_secs, 10);
-        assert_eq!(r2.end_secs, 40);
-
-        let r3 = extract_time_range("https://youtu.be/123 00:10 00:50").unwrap();
-        assert_eq!(r3.start_secs, 10);
-        assert_eq!(r3.end_secs, 50);
-
-        let r4 = extract_time_range("/clip https://youtu.be/123 30").unwrap();
-        assert_eq!(r4.start_secs, 0);
-        assert_eq!(r4.end_secs, 30);
     }
 }
 

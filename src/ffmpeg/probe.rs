@@ -1,13 +1,5 @@
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct VideoMetadata {
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    pub duration_secs: Option<u32>,
-    pub thumbnail_path: Option<PathBuf>,
-}
-
 /// Checks whether a media file contains at least one audio stream.
 pub async fn has_audio_stream(path: &Path) -> bool {
     let output = tokio::process::Command::new("ffprobe")
@@ -118,14 +110,4 @@ pub async fn probe_video_metadata(
     };
 
     (width, height, duration_secs, final_thumb)
-}
-
-/// Probes video file dimensions (width, height) using ffprobe.
-#[allow(dead_code)]
-pub async fn get_video_dimensions(path: &Path) -> Option<(u32, u32)> {
-    let (w, h, _, _) = probe_video_metadata(path).await;
-    match (w, h) {
-        (Some(width), Some(height)) if width > 0 && height > 0 => Some((width, height)),
-        _ => None,
-    }
 }

@@ -1,6 +1,16 @@
 use crate::settings::{QualityPreference, UserSettings};
 
-pub use crate::media::format_progress_bar;
+/// Formats a compact 10-block visual progress bar message.
+pub fn format_progress_bar(stage_label: &str, percent: u8) -> String {
+    let clamped = percent.min(100);
+    let filled = (usize::from(clamped) + 5) / 10;
+    let empty = 10usize.saturating_sub(filled);
+    let bar: String = std::iter::repeat('█')
+        .take(filled)
+        .chain(std::iter::repeat('░').take(empty))
+        .collect();
+    format!("{stage_label}: {clamped}%\n[{bar}]")
+}
 
 pub const WELCOME_MESSAGE: &str = "\
 Привет! Я бот для скачивания медиа в высоком качестве.
@@ -13,8 +23,7 @@ pub const WELCOME_MESSAGE: &str = "\
 • <b>Subway Surfers:</b> кнопка <code>🛹 + Subway Surfers</code> под видео или <code>/subway &lt;url&gt;</code>.
 • <b>Только аудио:</b> <code>/audio &lt;ссылка&gt;</code> или прямая ссылка на SoundCloud / Яндекс Музыку.
 • <b>Поиск:</b> <code>/yt</code> (YouTube), <code>/sc</code> (SoundCloud), <code>/ym</code> (Яндекс Музыка), <code>/ph</code> (Pornhub).
-• <b>Инлайн-режим (@bot):</b> набери <code>@имя_бота &lt;запрос&gt;</code> в любом чате для быстрого поиска музыки и видео (префиксы: <code>ym</code>, <code>sc</code>, <code>yt</code>).
-• <b>Настройки:</b> <code>/settings</code> (качество, скорость по умолчанию, аудио, отправка файлом, FLAC, инлайн-режим)
+• <b>Настройки:</b> <code>/settings</code> (качество, скорость по умолчанию, аудио, отправка файлом, FLAC)
 
 <i>Поддерживаются медиа в высоком качестве (до 2 ГБ) без водяных знаков.</i>";
 
@@ -59,29 +68,6 @@ pub fn build_settings_text(settings: &UserSettings) -> String {
         📎 <b>Отправка файлом:</b> {doc_desc}\n\n\
         <i>Нажми на кнопку, чтобы переключить:</i>",
         settings.default_speed.label()
-    )
-}
-
-pub fn build_inline_settings_text(settings: &UserSettings) -> String {
-    let prov_desc = settings.inline_provider.label();
-    let instant_desc = if settings.inline_instant_cached {
-        "<b>Включена</b> ⚡ <i>(готовый файл сразу в чат)</i>"
-    } else {
-        "Выключена <i>(всегда карточка со ссылкой)</i>"
-    };
-    let nsfw_desc = if settings.inline_allow_nsfw {
-        "<b>Разрешён</b> ⚠️ <i>(префикс ph доступен)</i>"
-    } else {
-        "Скрыт 🛡️ <i>(безопасный поиск для чатов)</i>"
-    };
-
-    format!(
-        "🌐 <b>Настройки инлайн-режима (@bot)</b>\n\n\
-        Инлайн-режим позволяет искать и отправлять треки и видео прямо в строке ввода любого чата!\n\n\
-        🔍 <b>Поиск без префикса:</b> {prov_desc}\n\
-        ⚡ <b>Мгновенная отправка из кэша:</b> {instant_desc}\n\
-        🔞 <b>18+ контент (Pornhub):</b> {nsfw_desc}\n\n\
-        <i>💡 Префиксы: <code>ym &lt;запрос&gt;</code>, <code>sc &lt;запрос&gt;</code>, <code>yt &lt;запрос&gt;</code> работают всегда.</i>"
     )
 }
 
@@ -130,5 +116,30 @@ pub fn format_sc_search_text(query: &str, page: usize, total_pages: usize) -> St
         )
     } else {
         format!("Результаты поиска на SoundCloud по запросу «{query}»:")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_format_progress_bar() {
+        assert_eq!(
+            format_progress_bar("📥 Скачивание", 0),
+            "📥 Скачивание: 0%\n[░░░░░░░░░░]"
+        );
+        assert_eq!(
+            format_progress_bar("📥 Скачивание", 50),
+            "📥 Скачивание: 50%\n[█████░░░░░]"
+        );
+        assert_eq!(
+            format_progress_bar("📤 Отправка", 36),
+            "📤 Отправка: 36%\n[████░░░░░░]"
+        );
+        assert_eq!(
+            format_progress_bar("📤 Отправка", 100),
+            "📤 Отправка: 100%\n[██████████]"
+        );
     }
 }

@@ -15,9 +15,6 @@ pub enum SettingsToggle {
     DefaultSearch,
     AudioOnly,
     SendAsDocument,
-    InlineProvider,
-    InlineInstant,
-    InlineNsfw,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -26,8 +23,6 @@ pub enum CallbackAction {
     CloseSearch,
     SwitchSearch { target: SearchProviderType, search_id: u64 },
     SettingsClose,
-    SettingsMenuInline,
-    SettingsMenuMain,
     SettingsToggle(SettingsToggle),
     Noop,
     Subway { url_id: u64 },
@@ -52,6 +47,43 @@ pub enum CallbackAction {
     Unknown(String),
 }
 
+fn parse_two_u64(s: &str) -> Option<(u64, u64)> {
+    let (a, b) = s.split_once(':')?;
+    Some((a.parse().ok()?, b.parse().ok()?))
+}
+
+fn parse_two_usize(s: &str) -> Option<(u64, usize)> {
+    let (a, b) = s.split_once(':')?;
+    Some((a.parse().ok()?, b.parse().ok()?))
+}
+
+fn parse_search_callback(
+    rest: &str,
+    provider: SearchProviderType,
+    on_select: impl FnOnce(&str) -> Option<CallbackAction>,
+) -> Option<CallbackAction> {
+    if rest == "cancel" {
+        return Some(CallbackAction::SearchCancel(provider));
+    }
+    if let Some(p_str) = rest.strip_prefix("p:") {
+        let (sid, page) = parse_two_usize(p_str)?;
+        return Some(CallbackAction::SearchPage {
+            provider,
+            search_id: sid,
+            page,
+        });
+    }
+    if let Some(n_str) = rest.strip_prefix("noop:") {
+        let (sid, page) = parse_two_usize(n_str)?;
+        return Some(CallbackAction::SearchNoop {
+            provider,
+            search_id: sid,
+            page,
+        });
+    }
+    on_select(rest)
+}
+
 impl CallbackAction {
     pub fn parse(data: &str) -> Self {
         if let Some(uid_str) = data.strip_prefix("dl:cancel:") {
@@ -65,17 +97,19 @@ impl CallbackAction {
         }
 
         if let Some(sw) = data.strip_prefix("sw:") {
-            let parts: Vec<&str> = sw.split(':').collect();
-            if parts.len() == 2 {
-                if let Ok(sid) = parts[1].parse::<u64>() {
-                    let provider = match parts[0] {
+            if let Some((prov_str, sid_str)) = sw.split_once(':') {
+                if let Ok(sid) = sid_str.parse::<u64>() {
+                    let provider = match prov_str {
                         "ym" => Some(SearchProviderType::Yandex),
                         "sc" => Some(SearchProviderType::SoundCloud),
                         "yt" => Some(SearchProviderType::YouTube),
                         _ => None,
                     };
                     if let Some(p) = provider {
-                        return Self::SwitchSearch { target: p, search_id: sid };
+                        return Self::SwitchSearch {
+                            target: p,
+                            search_id: sid,
+                        };
                     }
                 }
             }
@@ -84,8 +118,6 @@ impl CallbackAction {
         if let Some(sub) = data.strip_prefix("settings:") {
             return match sub {
                 "close" => Self::SettingsClose,
-                "menu:inline" => Self::SettingsMenuInline,
-                "menu:main" => Self::SettingsMenuMain,
                 "toggle:quality" | "q:auto" | "q:manual" => Self::SettingsToggle(SettingsToggle::Quality),
                 "toggle:speed" => Self::SettingsToggle(SettingsToggle::Speed),
                 "toggle:ym_quality" | "ym:optimal" | "ym:lossless" => Self::SettingsToggle(SettingsToggle::YmQuality),
@@ -93,9 +125,6 @@ impl CallbackAction {
                 "toggle:search" => Self::SettingsToggle(SettingsToggle::DefaultSearch),
                 "toggle:audio" => Self::SettingsToggle(SettingsToggle::AudioOnly),
                 "toggle:document" => Self::SettingsToggle(SettingsToggle::SendAsDocument),
-                "toggle:inline_provider" => Self::SettingsToggle(SettingsToggle::InlineProvider),
-                "toggle:inline_instant" => Self::SettingsToggle(SettingsToggle::InlineInstant),
-                "toggle:inline_nsfw" => Self::SettingsToggle(SettingsToggle::InlineNsfw),
                 _ => Self::Unknown(data.to_string()),
             };
         }
@@ -139,26 +168,20 @@ impl CallbackAction {
         }
 
         if let Some(spd_payload) = data.strip_prefix("spd:") {
-            if let Some(rest) = spd_payload.strip_prefix("a:") {
-                let parts: Vec<&str> = rest.split(':').collect();
-                if parts.len() == 2 {
-                    if let (Ok(uid), Ok(spd)) = (parts[0].parse::<u64>(), parts[1].parse::<f32>()) {
-                        return Self::SpeedApply { url_id: uid, speed: spd, is_audio: true };
-                    }
-                }
-            } else if let Some(rest) = spd_payload.strip_prefix("v:") {
-                let parts: Vec<&str> = rest.split(':').collect();
-                if parts.len() == 2 {
-                    if let (Ok(uid), Ok(spd)) = (parts[0].parse::<u64>(), parts[1].parse::<f32>()) {
-                        return Self::SpeedApply { url_id: uid, speed: spd, is_audio: false };
-                    }
-                }
+            let (is_audio, rest) = if let Some(r) = spd_payload.strip_prefix("a:") {
+                (true, r)
+            } else if let Some(r) = spd_payload.strip_prefix("v:") {
+                (false, r)
             } else {
-                let parts: Vec<&str> = spd_payload.split(':').collect();
-                if parts.len() == 2 {
-                    if let (Ok(uid), Ok(spd)) = (parts[0].parse::<u64>(), parts[1].parse::<f32>()) {
-                        return Self::SpeedApply { url_id: uid, speed: spd, is_audio: false };
-                    }
+                (false, spd_payload)
+            };
+            if let Some((uid_str, spd_str)) = rest.split_once(':') {
+                if let (Ok(uid), Ok(spd)) = (uid_str.parse::<u64>(), spd_str.parse::<f32>()) {
+                    return Self::SpeedApply {
+                        url_id: uid,
+                        speed: spd,
+                        is_audio,
+                    };
                 }
             }
         }
@@ -176,20 +199,17 @@ impl CallbackAction {
         }
 
         if let Some(p_payload) = data.strip_prefix("ch:p:") {
-            let parts: Vec<&str> = p_payload.split(':').collect();
-            if parts.len() == 2 {
-                if let (Ok(uid), Ok(page)) = (parts[0].parse::<u64>(), parts[1].parse::<usize>()) {
-                    return Self::ChaptersPage { url_id: uid, page };
-                }
+            if let Some((uid, page)) = parse_two_usize(p_payload) {
+                return Self::ChaptersPage { url_id: uid, page };
             }
         }
 
         if let Some(get_payload) = data.strip_prefix("ch:get:") {
-            let parts: Vec<&str> = get_payload.split(':').collect();
-            if parts.len() == 2 {
-                if let (Ok(uid), Ok(idx)) = (parts[0].parse::<u64>(), parts[1].parse::<usize>()) {
-                    return Self::ChaptersGet { url_id: uid, chapter_idx: idx };
-                }
+            if let Some((uid, idx)) = parse_two_usize(get_payload) {
+                return Self::ChaptersGet {
+                    url_id: uid,
+                    chapter_idx: idx,
+                };
             }
         }
 
@@ -203,108 +223,53 @@ impl CallbackAction {
             if q_payload == "cancel" {
                 return Self::QualityCancel;
             }
-            let parts: Vec<&str> = q_payload.split(':').collect();
-            if parts.len() == 2 {
-                if let (Ok(h), Ok(uid)) = (parts[0].parse::<u16>(), parts[1].parse::<u64>()) {
-                    return Self::QualitySelect { height: h, url_id: uid };
-                }
+            if let Some((h, uid)) = parse_two_u64(q_payload) {
+                return Self::QualitySelect {
+                    height: h as u16,
+                    url_id: uid,
+                };
             }
         }
 
         if let Some(ph) = data.strip_prefix("ph:") {
-            if ph == "cancel" {
-                return Self::SearchCancel(SearchProviderType::Pornhub);
+            if let Some(action) = parse_search_callback(ph, SearchProviderType::Pornhub, |v| {
+                Some(Self::SearchSelectPh {
+                    viewkey: v.to_string(),
+                })
+            }) {
+                return action;
             }
-            if let Some(rest) = ph.strip_prefix("p:") {
-                let parts: Vec<&str> = rest.split(':').collect();
-                if parts.len() == 2 {
-                    if let (Ok(sid), Ok(p)) = (parts[0].parse::<u64>(), parts[1].parse::<usize>()) {
-                        return Self::SearchPage { provider: SearchProviderType::Pornhub, search_id: sid, page: p };
-                    }
-                }
-            }
-            if let Some(rest) = ph.strip_prefix("noop:") {
-                let parts: Vec<&str> = rest.split(':').collect();
-                if parts.len() == 2 {
-                    if let (Ok(sid), Ok(p)) = (parts[0].parse::<u64>(), parts[1].parse::<usize>()) {
-                        return Self::SearchNoop { provider: SearchProviderType::Pornhub, search_id: sid, page: p };
-                    }
-                }
-            }
-            return Self::SearchSelectPh { viewkey: ph.to_string() };
         }
 
         if let Some(ym) = data.strip_prefix("ym:") {
-            if ym == "cancel" {
-                return Self::SearchCancel(SearchProviderType::Yandex);
+            if let Some(action) = parse_search_callback(ym, SearchProviderType::Yandex, |t| {
+                Some(Self::SearchSelectYm {
+                    track_id: t.to_string(),
+                })
+            }) {
+                return action;
             }
-            if let Some(rest) = ym.strip_prefix("p:") {
-                let parts: Vec<&str> = rest.split(':').collect();
-                if parts.len() == 2 {
-                    if let (Ok(sid), Ok(p)) = (parts[0].parse::<u64>(), parts[1].parse::<usize>()) {
-                        return Self::SearchPage { provider: SearchProviderType::Yandex, search_id: sid, page: p };
-                    }
-                }
-            }
-            if let Some(rest) = ym.strip_prefix("noop:") {
-                let parts: Vec<&str> = rest.split(':').collect();
-                if parts.len() == 2 {
-                    if let (Ok(sid), Ok(p)) = (parts[0].parse::<u64>(), parts[1].parse::<usize>()) {
-                        return Self::SearchNoop { provider: SearchProviderType::Yandex, search_id: sid, page: p };
-                    }
-                }
-            }
-            return Self::SearchSelectYm { track_id: ym.to_string() };
         }
 
         if let Some(yt) = data.strip_prefix("yt:") {
-            if yt == "cancel" {
-                return Self::SearchCancel(SearchProviderType::YouTube);
+            if let Some(action) = parse_search_callback(yt, SearchProviderType::YouTube, |v| {
+                Some(Self::SearchSelectYt {
+                    video_id: v.to_string(),
+                })
+            }) {
+                return action;
             }
-            if let Some(rest) = yt.strip_prefix("p:") {
-                let parts: Vec<&str> = rest.split(':').collect();
-                if parts.len() == 2 {
-                    if let (Ok(sid), Ok(p)) = (parts[0].parse::<u64>(), parts[1].parse::<usize>()) {
-                        return Self::SearchPage { provider: SearchProviderType::YouTube, search_id: sid, page: p };
-                    }
-                }
-            }
-            if let Some(rest) = yt.strip_prefix("noop:") {
-                let parts: Vec<&str> = rest.split(':').collect();
-                if parts.len() == 2 {
-                    if let (Ok(sid), Ok(p)) = (parts[0].parse::<u64>(), parts[1].parse::<usize>()) {
-                        return Self::SearchNoop { provider: SearchProviderType::YouTube, search_id: sid, page: p };
-                    }
-                }
-            }
-            return Self::SearchSelectYt { video_id: yt.to_string() };
         }
 
         if let Some(sc) = data.strip_prefix("sc:") {
-            if sc == "cancel" {
-                return Self::SearchCancel(SearchProviderType::SoundCloud);
-            }
-            if let Some(rest) = sc.strip_prefix("p:") {
-                let parts: Vec<&str> = rest.split(':').collect();
-                if parts.len() == 2 {
-                    if let (Ok(sid), Ok(p)) = (parts[0].parse::<u64>(), parts[1].parse::<usize>()) {
-                        return Self::SearchPage { provider: SearchProviderType::SoundCloud, search_id: sid, page: p };
-                    }
-                }
-            }
-            if let Some(rest) = sc.strip_prefix("noop:") {
-                let parts: Vec<&str> = rest.split(':').collect();
-                if parts.len() == 2 {
-                    if let (Ok(sid), Ok(p)) = (parts[0].parse::<u64>(), parts[1].parse::<usize>()) {
-                        return Self::SearchNoop { provider: SearchProviderType::SoundCloud, search_id: sid, page: p };
-                    }
-                }
-            }
-            let parts: Vec<&str> = sc.split(':').collect();
-            if parts.len() == 2 {
-                if let (Ok(sid), Ok(idx)) = (parts[0].parse::<u64>(), parts[1].parse::<usize>()) {
-                    return Self::SearchSelectSc { search_id: sid, item_idx: idx };
-                }
+            if let Some(action) = parse_search_callback(sc, SearchProviderType::SoundCloud, |s| {
+                let (sid, idx) = parse_two_usize(s)?;
+                Some(Self::SearchSelectSc {
+                    search_id: sid,
+                    item_idx: idx,
+                })
+            }) {
+                return action;
             }
         }
 
@@ -334,14 +299,6 @@ mod tests {
         assert_eq!(
             CallbackAction::parse("settings:toggle:ym_uncensored"),
             CallbackAction::SettingsToggle(SettingsToggle::YmUncensored)
-        );
-        assert_eq!(
-            CallbackAction::parse("settings:menu:inline"),
-            CallbackAction::SettingsMenuInline
-        );
-        assert_eq!(
-            CallbackAction::parse("settings:toggle:inline_provider"),
-            CallbackAction::SettingsToggle(SettingsToggle::InlineProvider)
         );
         assert_eq!(
             CallbackAction::parse("spd:a:42:1.15"),

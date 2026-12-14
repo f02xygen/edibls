@@ -1,5 +1,6 @@
 use crate::providers::soundcloud::is_soundcloud_url;
-use crate::providers::yandex::is_yandex_music_url;
+use crate::providers::yandex::{extract_yandex_track_id, is_yandex_music_url};
+use crate::providers::youtube::extract_youtube_video_id;
 
 /// Extracts the first HTTP/HTTPS URL found in the message text.
 pub fn extract_url(text: &str) -> Option<&str> {
@@ -125,6 +126,67 @@ pub fn is_audio_request(url: &str, text: &str, user_audio_only_setting: bool) ->
         || text.starts_with("/mp3")
         || text.starts_with("/sc")
         || text.contains("audio")
+}
+
+/// Normalizes media URLs to increase cache hit rate across clients and variations.
+pub fn normalize_media_url(raw_url: &str) -> String {
+    let trimmed = raw_url.trim();
+    let (base_part, fragment_part) = match trimmed.split_once('#') {
+        Some((b, f)) => (b.trim(), Some(f.trim())),
+        None => (trimmed, None),
+    };
+
+    let Ok(mut parsed) = reqwest::Url::parse(base_part) else {
+        return trimmed.to_string();
+    };
+
+    let normalized_base = if let Some(yt_id) = extract_youtube_video_id(base_part) {
+        Some(format!("https://www.youtube.com/watch?v={yt_id}"))
+    } else if let Some(ym_id) = extract_yandex_track_id(base_part) {
+        Some(format!("https://music.yandex.ru/track/{ym_id}"))
+    } else {
+        None
+    };
+
+    let mut result = match normalized_base {
+        Some(base) => base,
+        None => {
+            let tracking_params = [
+                "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
+                "si", "feature", "igsh", "igshid", "_t", "_r", "sender_device",
+                "is_from_webapp", "share_id", "source", "ref", "fbclid",
+            ];
+
+            let query_pairs: Vec<(String, String)> = parsed
+                .query_pairs()
+                .filter(|(k, _)| !tracking_params.contains(&k.as_ref()))
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+
+            parsed.set_query(None);
+            if !query_pairs.is_empty() {
+                let mut pairs_mut = parsed.query_pairs_mut();
+                for (k, v) in &query_pairs {
+                    pairs_mut.append_pair(k, v);
+                }
+            }
+
+            let mut res = parsed.to_string();
+            if res.ends_with('/') && !res.ends_with("://") {
+                res.pop();
+            }
+            res
+        }
+    };
+
+    if let Some(frag) = fragment_part {
+        if !frag.is_empty() {
+            result.push('#');
+            result.push_str(frag);
+        }
+    }
+
+    result
 }
 
 #[cfg(test)]

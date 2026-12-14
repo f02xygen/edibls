@@ -4,6 +4,8 @@ use std::collections::HashSet;
 use std::time::Duration;
 use tokio::process::Command;
 
+use crate::parsing::{format_duration_mmss, truncate_with_ellipsis};
+
 const MAX_SEARCH_RESULTS: usize = 30;
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -18,11 +20,6 @@ pub struct YouTubeVideoInfo {
 }
 
 impl YouTubeVideoInfo {
-    /// Returns the HTTPS URL for the video thumbnail.
-    pub fn thumbnail_url(&self) -> String {
-        format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", self.id)
-    }
-
     /// Formats a human-readable label for a Telegram inline keyboard button.
     pub fn button_label(&self) -> String {
         let uploader_str = self.uploader.as_deref().unwrap_or("YouTube");
@@ -32,13 +29,7 @@ impl YouTubeVideoInfo {
         };
 
         let base = format!("🎬 {uploader_str} — {}", self.title);
-        let max_base_chars = 54usize;
-        let truncated_base = if base.chars().count() > max_base_chars {
-            let s: String = base.chars().take(max_base_chars - 1).collect();
-            format!("{s}…")
-        } else {
-            base
-        };
+        let truncated_base = truncate_with_ellipsis(&base, 54);
 
         format!("{truncated_base}{dur}")
     }
@@ -270,19 +261,10 @@ impl YouTubeChapter {
     pub fn button_label(&self) -> String {
         let s_min = self.start_secs / 60;
         let s_sec = self.start_secs % 60;
-        let dur = self.end_secs.saturating_sub(self.start_secs);
-        let d_min = dur / 60;
-        let d_sec = dur % 60;
-        let dur_str = format!("{d_min}:{d_sec:02}");
+        let dur_str = format_duration_mmss(self.end_secs.saturating_sub(self.start_secs));
 
         let base = format!("{:02}:{:02} {}", s_min, s_sec, self.title);
-        let max_base_chars = 46usize;
-        let truncated = if base.chars().count() > max_base_chars {
-            let s: String = base.chars().take(max_base_chars - 1).collect();
-            format!("{s}…")
-        } else {
-            base
-        };
+        let truncated = truncate_with_ellipsis(&base, 46);
         format!("{truncated} [{dur_str}]")
     }
 }

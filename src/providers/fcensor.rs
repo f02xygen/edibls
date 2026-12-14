@@ -11,6 +11,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, RwLock};
 
 use crate::media::{process_audio_metadata, AudioTrack};
+use crate::parsing::{normalize_search_text, search_tokens};
 use crate::providers::yandex::YandexTrackInfo;
 
 const DEFAULT_FCENSOR_LIST_URL: &str =
@@ -69,6 +70,14 @@ struct CachedIndexState {
 
 static INDEX_STATE: OnceLock<RwLock<Option<CachedIndexState>>> = OnceLock::new();
 static REFRESH_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static FCENSOR_CONFIG: OnceLock<(bool, String)> = OnceLock::new();
+
+pub fn init_from_config(enabled: bool, list_url: Option<String>) {
+    let url = list_url
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_FCENSOR_LIST_URL.to_string());
+    let _ = FCENSOR_CONFIG.set((enabled, url));
+}
 
 fn get_index_state() -> &'static RwLock<Option<CachedIndexState>> {
     INDEX_STATE.get_or_init(|| RwLock::new(None))
@@ -90,21 +99,17 @@ fn fcensor_http_client() -> &'static reqwest::Client {
 }
 
 pub fn is_fcensor_enabled() -> bool {
-    match std::env::var("FCENSOR_ENABLED") {
-        Ok(v) => {
-            let low = v.trim().to_lowercase();
-            !matches!(low.as_str(), "0" | "false" | "no" | "off")
-        }
-        Err(_) => true,
+    if let Some((enabled, _)) = FCENSOR_CONFIG.get() {
+        return *enabled;
     }
+    true
 }
 
 fn fcensor_list_url() -> String {
-    std::env::var("FCENSOR_LIST_URL")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| DEFAULT_FCENSOR_LIST_URL.to_string())
+    if let Some((_, url)) = FCENSOR_CONFIG.get() {
+        return url.clone();
+    }
+    DEFAULT_FCENSOR_LIST_URL.to_string()
 }
 
 fn httpsify(url: &str) -> String {
@@ -513,30 +518,6 @@ pub async fn apply_replacement_durations(tracks: &mut [YandexTrackInfo]) {
             }
         }
     }
-}
-
-fn normalize_search_text(s: &str) -> String {
-    let mapped: String = s
-        .to_lowercase()
-        .chars()
-        .map(|c| {
-            if c == 'ё' {
-                'е'
-            } else if c.is_alphanumeric() {
-                c
-            } else {
-                ' '
-            }
-        })
-        .collect();
-    mapped.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn search_tokens(s: &str) -> Vec<String> {
-    normalize_search_text(s)
-        .split_whitespace()
-        .map(str::to_string)
-        .collect()
 }
 
 /// Searches restored/deleted tracks stored with metadata in `FkCensorData`.

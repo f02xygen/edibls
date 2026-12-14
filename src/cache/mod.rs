@@ -5,10 +5,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use teloxide::types::FileId;
 
-use crate::providers::pornhub::PornhubVideoInfo;
-use crate::providers::soundcloud::SoundcloudTrackInfo;
-use crate::providers::yandex::YandexTrackInfo;
-use crate::providers::youtube::{YouTubeChapter, YouTubeVideoInfo};
+pub mod bounded;
+pub mod search_cache;
+
+pub use crate::parsing::normalize_media_url;
+pub use search_cache::SearchCache;
 
 /// Maximum total media size tracked by the cache (5 GB).
 const MAX_CACHE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
@@ -23,6 +24,15 @@ pub enum CachedMedia {
         photo_file_ids: Vec<FileId>,
         audio_file_id: Option<FileId>,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MediaCacheKey {
+    pub url: String,
+    pub audio_only: bool,
+    pub max_height: Option<u16>,
+    pub send_as_document: bool,
+    pub uncensored: bool,
 }
 
 #[derive(Clone)]
@@ -66,131 +76,18 @@ pub struct MediaCache {
     storage_path: Option<PathBuf>,
 }
 
-/// Normalizes media URLs to increase cache hit rate across clients and variations.
-pub fn normalize_media_url(raw_url: &str) -> String {
-    let trimmed = raw_url.trim();
-    let (base_part, fragment_part) = match trimmed.split_once('#') {
-        Some((b, f)) => (b.trim(), Some(f.trim())),
-        None => (trimmed, None),
-    };
-
-    let Ok(mut parsed) = reqwest::Url::parse(base_part) else {
-        return trimmed.to_string();
-    };
-
-    let host = parsed.host_str().unwrap_or("").to_lowercase();
-
-    // 1. YouTube normalization
-    let normalized_base = if host == "youtu.be" {
-        let video_id = parsed.path().trim_start_matches('/');
-        if !video_id.is_empty() {
-            Some(format!("https://www.youtube.com/watch?v={video_id}"))
-        } else {
-            None
-        }
-    } else if host.contains("youtube.com") {
-        if parsed.path().starts_with("/shorts/") {
-            let video_id = parsed.path().trim_start_matches("/shorts/").trim_end_matches('/');
-            if !video_id.is_empty() {
-                Some(format!("https://www.youtube.com/watch?v={video_id}"))
-            } else {
-                None
-            }
-        } else if parsed.path().starts_with("/watch") {
-            let mut video_id = None;
-            for (k, v) in parsed.query_pairs() {
-                if k == "v" {
-                    video_id = Some(v.into_owned());
-                    break;
-                }
-            }
-            video_id.map(|id| format!("https://www.youtube.com/watch?v={id}"))
-        } else {
-            None
-        }
-    } else if host.contains("music.yandex.") || host.contains("yandex.ru") {
-        let path = parsed.path();
-        if let Some(idx) = path.find("/track/") {
-            let track_part = &path[idx + "/track/".len()..];
-            let tid = track_part.split('/').next().unwrap_or("");
-            if !tid.is_empty() && tid.chars().all(|c| c.is_ascii_digit()) {
-                Some(format!("https://music.yandex.ru/track/{tid}"))
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    let mut result = match normalized_base {
-        Some(base) => base,
-        None => {
-            // Strip common tracking query params
-            let tracking_params = [
-                "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
-                "si", "feature", "igsh", "igshid", "_t", "_r", "sender_device",
-                "is_from_webapp", "share_id", "source", "ref", "fbclid",
-            ];
-
-            let query_pairs: Vec<(String, String)> = parsed
-                .query_pairs()
-                .filter(|(k, _)| !tracking_params.contains(&k.as_ref()))
-                .map(|(k, v)| (k.into_owned(), v.into_owned()))
-                .collect();
-
-            parsed.set_query(None);
-            if !query_pairs.is_empty() {
-                let mut pairs_mut = parsed.query_pairs_mut();
-                for (k, v) in &query_pairs {
-                    pairs_mut.append_pair(k, v);
-                }
-            }
-
-            let mut res = parsed.to_string();
-            if res.ends_with('/') && !res.ends_with("://") {
-                res.pop();
-            }
-            res
-        }
-    };
-
-    if let Some(frag) = fragment_part {
-        if !frag.is_empty() {
-            result.push('#');
-            result.push_str(frag);
-        }
-    }
-
-    result
-}
-
 #[derive(Default)]
 struct CacheState {
-    media: HashMap<(String, bool, Option<u16>, bool, bool), CacheEntry>,
-    media_order: VecDeque<(String, bool, Option<u16>, bool, bool)>,
+    media: HashMap<MediaCacheKey, CacheEntry>,
+    media_order: VecDeque<MediaCacheKey>,
     total_bytes: u64,
     url_to_id: HashMap<String, u64>,
     id_to_url: HashMap<u64, String>,
     url_order: VecDeque<(u64, String)>,
-    ph_searches: HashMap<u64, (String, Vec<PornhubVideoInfo>)>,
-    ph_search_order: VecDeque<u64>,
-    ym_searches: HashMap<u64, (String, Vec<YandexTrackInfo>)>,
-    ym_search_order: VecDeque<u64>,
-    yt_searches: HashMap<u64, (String, Vec<YouTubeVideoInfo>)>,
-    yt_search_order: VecDeque<u64>,
-    yt_chapters: HashMap<u64, Vec<YouTubeChapter>>,
-    yt_chapter_order: VecDeque<u64>,
-    sc_searches: HashMap<u64, (String, Vec<SoundcloudTrackInfo>)>,
-    sc_search_order: VecDeque<u64>,
-    search_queries: HashMap<u64, String>,
-    search_query_order: VecDeque<u64>,
 }
 
 impl MediaCache {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(CacheState::default())),
@@ -211,13 +108,13 @@ impl MediaCache {
                     Ok(persisted) => {
                         next_id = persisted.next_id.max(1);
                         for item in persisted.media_items {
-                            let key = (
-                                item.url,
-                                item.audio_only,
-                                item.max_height,
-                                item.send_as_document,
-                                item.uncensored,
-                            );
+                            let key = MediaCacheKey {
+                                url: item.url,
+                                audio_only: item.audio_only,
+                                max_height: item.max_height,
+                                send_as_document: item.send_as_document,
+                                uncensored: item.uncensored,
+                            };
                             state.total_bytes = state.total_bytes.saturating_add(item.size_bytes);
                             state.media_order.push_back(key.clone());
                             state.media.insert(
@@ -278,11 +175,11 @@ impl MediaCache {
             .iter()
             .filter_map(|key| {
                 state.media.get(key).map(|entry| PersistedMediaItem {
-                    url: key.0.clone(),
-                    audio_only: key.1,
-                    max_height: key.2,
-                    send_as_document: key.3,
-                    uncensored: key.4,
+                    url: key.url.clone(),
+                    audio_only: key.audio_only,
+                    max_height: key.max_height,
+                    send_as_document: key.send_as_document,
+                    uncensored: key.uncensored,
                     media: entry.media.clone(),
                     size_bytes: entry.size_bytes,
                 })
@@ -323,8 +220,14 @@ impl MediaCache {
     }
 
     /// Retrieves cached Telegram `FileId`(s) for the given URL, mode (`audio_only`), resolution (`max_height`), and format (`send_as_document`).
-    #[allow(dead_code)]
-    pub fn get(&self, url: &str, audio_only: bool, max_height: Option<u16>, send_as_document: bool) -> Option<CachedMedia> {
+    #[cfg(test)]
+    pub fn get(
+        &self,
+        url: &str,
+        audio_only: bool,
+        max_height: Option<u16>,
+        send_as_document: bool,
+    ) -> Option<CachedMedia> {
         self.get_with_uncensored(url, audio_only, max_height, send_as_document, false)
     }
 
@@ -337,12 +240,15 @@ impl MediaCache {
         send_as_document: bool,
         uncensored: bool,
     ) -> Option<CachedMedia> {
-        let normalized = normalize_media_url(url);
+        let key = MediaCacheKey {
+            url: normalize_media_url(url),
+            audio_only,
+            max_height,
+            send_as_document,
+            uncensored,
+        };
         let state = self.inner.lock().ok()?;
-        state
-            .media
-            .get(&(normalized, audio_only, max_height, send_as_document, uncensored))
-            .map(|entry| entry.media.clone())
+        state.media.get(&key).map(|entry| entry.media.clone())
     }
 
     /// Looks up any cached video `FileId` for the given URL, preferring one that matches `preferred_height` if specified.
@@ -350,10 +256,10 @@ impl MediaCache {
         let normalized = normalize_media_url(url);
         let state = self.inner.lock().ok()?;
         let mut fallback = None;
-        for ((entry_url, audio_only, height, _, _), entry) in &state.media {
-            if !audio_only && entry_url == &normalized {
+        for (key, entry) in &state.media {
+            if !key.audio_only && key.url == normalized {
                 if let CachedMedia::Video(ref fid) = entry.media {
-                    if *height == preferred_height {
+                    if key.max_height == preferred_height {
                         return Some(fid.clone());
                     }
                     if fallback.is_none() {
@@ -371,11 +277,15 @@ impl MediaCache {
     }
 
     /// Looks up any cached audio `FileId` for the given URL and `uncensored` mode.
-    pub fn get_cached_audio_file_id_with_uncensored(&self, url: &str, uncensored: bool) -> Option<FileId> {
+    pub fn get_cached_audio_file_id_with_uncensored(
+        &self,
+        url: &str,
+        uncensored: bool,
+    ) -> Option<FileId> {
         let normalized = normalize_media_url(url);
         let state = self.inner.lock().ok()?;
-        for ((entry_url, audio_only, _, _, entry_uncensored), entry) in &state.media {
-            if *audio_only && *entry_uncensored == uncensored && entry_url == &normalized {
+        for (key, entry) in &state.media {
+            if key.audio_only && key.uncensored == uncensored && key.url == normalized {
                 if let CachedMedia::Audio(ref fids) = entry.media {
                     if let Some(first) = fids.first() {
                         return Some(first.clone());
@@ -386,9 +296,7 @@ impl MediaCache {
         None
     }
 
-    /// Stores Telegram `FileId`(s) for the given URL, mode (`audio_only`), resolution (`max_height`), and format (`send_as_document`),
-    /// evicting the earliest entries once the 5 GB or entry limit is reached.
-    #[allow(dead_code)]
+    /// Stores Telegram `FileId`(s) for the given URL, mode (`audio_only`), resolution (`max_height`), and format (`send_as_document`).
     pub fn insert(
         &self,
         url: &str,
@@ -398,7 +306,15 @@ impl MediaCache {
         media: CachedMedia,
         size_bytes: u64,
     ) {
-        self.insert_with_uncensored(url, audio_only, max_height, send_as_document, false, media, size_bytes);
+        self.insert_with_uncensored(
+            url,
+            audio_only,
+            max_height,
+            send_as_document,
+            false,
+            media,
+            size_bytes,
+        );
     }
 
     /// Stores Telegram `FileId`(s) with explicit `uncensored` mode flag.
@@ -412,16 +328,19 @@ impl MediaCache {
         media: CachedMedia,
         size_bytes: u64,
     ) {
-        let normalized = normalize_media_url(url);
+        let key = MediaCacheKey {
+            url: normalize_media_url(url),
+            audio_only,
+            max_height,
+            send_as_document,
+            uncensored,
+        };
         if let Ok(mut state) = self.inner.lock() {
-            let key = (normalized, audio_only, max_height, send_as_document, uncensored);
-
             if let Some(old) = state.media.remove(&key) {
                 state.total_bytes = state.total_bytes.saturating_sub(old.size_bytes);
                 state.media_order.retain(|k| k != &key);
             }
 
-            // Evict earliest entries (FIFO) until within the 5 GB and max-entry limits
             while (!state.media_order.is_empty()
                 && state.total_bytes.saturating_add(size_bytes) > MAX_CACHE_BYTES)
                 || state.media_order.len() >= MAX_CACHE_ENTRIES
@@ -473,159 +392,6 @@ impl MediaCache {
         let state = self.inner.lock().ok()?;
         state.id_to_url.get(&id).cloned()
     }
-
-    /// Stores a raw search query and returns a compact search ID.
-    pub fn store_search_query(&self, query: String) -> u64 {
-        if let Ok(mut state) = self.inner.lock() {
-            while state.search_query_order.len() >= 500 {
-                if let Some(old_id) = state.search_query_order.pop_front() {
-                    state.search_queries.remove(&old_id);
-                }
-            }
-            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            state.search_query_order.push_back(id);
-            state.search_queries.insert(id, query);
-            id
-        } else {
-            0
-        }
-    }
-
-    /// Retrieves a search query by search ID across any registered search cache.
-    pub fn get_search_query(&self, id: u64) -> Option<String> {
-        let state = self.inner.lock().ok()?;
-        if let Some(q) = state.search_queries.get(&id) {
-            return Some(q.clone());
-        }
-        if let Some((q, _)) = state.ym_searches.get(&id) {
-            return Some(q.clone());
-        }
-        if let Some((q, _)) = state.sc_searches.get(&id) {
-            return Some(q.clone());
-        }
-        if let Some((q, _)) = state.yt_searches.get(&id) {
-            return Some(q.clone());
-        }
-        if let Some((q, _)) = state.ph_searches.get(&id) {
-            return Some(q.clone());
-        }
-        None
-    }
-
-    /// Stores Pornhub search results and returns a compact search ID.
-    pub fn store_ph_search(&self, query: String, videos: Vec<PornhubVideoInfo>) -> u64 {
-        if let Ok(mut state) = self.inner.lock() {
-            while state.ph_search_order.len() >= 500 {
-                if let Some(old_id) = state.ph_search_order.pop_front() {
-                    state.ph_searches.remove(&old_id);
-                }
-            }
-            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            state.ph_search_order.push_back(id);
-            state.search_queries.insert(id, query.clone());
-            state.ph_searches.insert(id, (query, videos));
-            id
-        } else {
-            0
-        }
-    }
-
-    /// Retrieves cached Pornhub search results by search ID.
-    pub fn get_ph_search(&self, id: u64) -> Option<(String, Vec<PornhubVideoInfo>)> {
-        let state = self.inner.lock().ok()?;
-        state.ph_searches.get(&id).cloned()
-    }
-
-    /// Stores Yandex Music search results and returns a compact search ID.
-    pub fn store_ym_search(&self, query: String, tracks: Vec<YandexTrackInfo>) -> u64 {
-        if let Ok(mut state) = self.inner.lock() {
-            while state.ym_search_order.len() >= 500 {
-                if let Some(old_id) = state.ym_search_order.pop_front() {
-                    state.ym_searches.remove(&old_id);
-                }
-            }
-            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            state.ym_search_order.push_back(id);
-            state.search_queries.insert(id, query.clone());
-            state.ym_searches.insert(id, (query, tracks));
-            id
-        } else {
-            0
-        }
-    }
-
-    /// Retrieves cached Yandex Music search results by search ID.
-    pub fn get_ym_search(&self, id: u64) -> Option<(String, Vec<YandexTrackInfo>)> {
-        let state = self.inner.lock().ok()?;
-        state.ym_searches.get(&id).cloned()
-    }
-
-    /// Stores YouTube search results and returns a compact search ID.
-    pub fn store_yt_search(&self, query: String, videos: Vec<YouTubeVideoInfo>) -> u64 {
-        if let Ok(mut state) = self.inner.lock() {
-            while state.yt_search_order.len() >= 500 {
-                if let Some(old_id) = state.yt_search_order.pop_front() {
-                    state.yt_searches.remove(&old_id);
-                }
-            }
-            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            state.yt_search_order.push_back(id);
-            state.search_queries.insert(id, query.clone());
-            state.yt_searches.insert(id, (query, videos));
-            id
-        } else {
-            0
-        }
-    }
-
-    /// Retrieves cached YouTube search results by search ID.
-    pub fn get_yt_search(&self, id: u64) -> Option<(String, Vec<YouTubeVideoInfo>)> {
-        let state = self.inner.lock().ok()?;
-        state.yt_searches.get(&id).cloned()
-    }
-
-    /// Stores YouTube chapters for a registered URL ID.
-    pub fn store_yt_chapters(&self, url_id: u64, chapters: Vec<YouTubeChapter>) {
-        if let Ok(mut state) = self.inner.lock() {
-            while state.yt_chapter_order.len() >= 500 {
-                if let Some(old_id) = state.yt_chapter_order.pop_front() {
-                    state.yt_chapters.remove(&old_id);
-                }
-            }
-            state.yt_chapter_order.push_back(url_id);
-            state.yt_chapters.insert(url_id, chapters);
-        }
-    }
-
-    /// Retrieves cached YouTube chapters by URL ID.
-    pub fn get_yt_chapters(&self, url_id: u64) -> Option<Vec<YouTubeChapter>> {
-        let state = self.inner.lock().ok()?;
-        state.yt_chapters.get(&url_id).cloned()
-    }
-
-    /// Stores SoundCloud search results and returns a compact search ID.
-    pub fn store_sc_search(&self, query: String, tracks: Vec<SoundcloudTrackInfo>) -> u64 {
-        if let Ok(mut state) = self.inner.lock() {
-            while state.sc_search_order.len() >= 500 {
-                if let Some(old_id) = state.sc_search_order.pop_front() {
-                    state.sc_searches.remove(&old_id);
-                }
-            }
-            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            state.sc_search_order.push_back(id);
-            state.search_queries.insert(id, query.clone());
-            state.sc_searches.insert(id, (query, tracks));
-            id
-        } else {
-            0
-        }
-    }
-
-    /// Retrieves cached SoundCloud search results by search ID.
-    pub fn get_sc_search(&self, id: u64) -> Option<(String, Vec<SoundcloudTrackInfo>)> {
-        let state = self.inner.lock().ok()?;
-        state.sc_searches.get(&id).cloned()
-    }
 }
 
 #[cfg(test)]
@@ -659,93 +425,8 @@ mod tests {
         );
         assert_eq!(reloaded.get(url, false, Some(720), true), None);
 
-        // Next registered URL gets a new non-colliding ID
         let url2_id = reloaded.register_url("https://soundcloud.com/artist/track");
         assert!(url2_id > url_id);
-    }
-
-    #[test]
-    fn test_ph_search_cache_store_and_get() {
-        let cache = MediaCache::new();
-        let video = PornhubVideoInfo {
-            vkey: "ph123".to_string(),
-            title: "Test Video".to_string(),
-            uploader: Some("Test Channel".to_string()),
-            duration: Some("10:00".to_string()),
-        };
-        let id = cache.store_ph_search("test query".to_string(), vec![video.clone()]);
-        assert_ne!(id, 0);
-
-        let retrieved = cache.get_ph_search(id);
-        assert!(retrieved.is_some());
-        let (query, list) = retrieved.unwrap();
-        assert_eq!(query, "test query");
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].vkey, "ph123");
-    }
-
-    #[test]
-    fn test_ym_search_cache_store_and_get() {
-        let cache = MediaCache::new();
-        let track = YandexTrackInfo {
-            id: "456".to_string(),
-            title: "Test Song".to_string(),
-            version: None,
-            artists: vec!["Artist".to_string()],
-            duration_ms: Some(180000),
-            cover_uri: None,
-        };
-        let id = cache.store_ym_search("song query".to_string(), vec![track.clone()]);
-        assert_ne!(id, 0);
-
-        let retrieved = cache.get_ym_search(id);
-        assert!(retrieved.is_some());
-        let (query, list) = retrieved.unwrap();
-        assert_eq!(query, "song query");
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].id, "456");
-    }
-
-    #[test]
-    fn test_yt_search_cache_store_and_get() {
-        let cache = MediaCache::new();
-        let video = YouTubeVideoInfo {
-            id: "yt123".to_string(),
-            title: "Test YT Video".to_string(),
-            uploader: Some("Channel".to_string()),
-            duration_str: Some("2:00".to_string()),
-            url: "https://www.youtube.com/watch?v=yt123".to_string(),
-        };
-        let id = cache.store_yt_search("yt query".to_string(), vec![video.clone()]);
-        assert_ne!(id, 0);
-
-        let retrieved = cache.get_yt_search(id);
-        assert!(retrieved.is_some());
-        let (query, list) = retrieved.unwrap();
-        assert_eq!(query, "yt query");
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].id, "yt123");
-    }
-
-    #[test]
-    fn test_sc_search_cache_store_and_get() {
-        let cache = MediaCache::new();
-        let track = SoundcloudTrackInfo {
-            id: "sc123".to_string(),
-            title: "Test SC Track".to_string(),
-            uploader: Some("Artist".to_string()),
-            duration_str: Some("3:00".to_string()),
-            url: "https://soundcloud.com/test".to_string(),
-        };
-        let id = cache.store_sc_search("sc query".to_string(), vec![track.clone()]);
-        assert_ne!(id, 0);
-
-        let retrieved = cache.get_sc_search(id);
-        assert!(retrieved.is_some());
-        let (query, list) = retrieved.unwrap();
-        assert_eq!(query, "sc query");
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].id, "sc123");
     }
 
     #[test]
@@ -785,34 +466,6 @@ mod tests {
     }
 
     #[test]
-    fn test_search_query_retrieval() {
-        let cache = MediaCache::new();
-        let q_id = cache.store_search_query("Bohemian Rhapsody".to_string());
-        assert_eq!(cache.get_search_query(q_id).as_deref(), Some("Bohemian Rhapsody"));
-    }
-
-    #[test]
-    fn test_yt_chapters_cache() {
-        let cache = MediaCache::new();
-        let chs = vec![
-            YouTubeChapter {
-                title: "Intro".to_string(),
-                start_secs: 0,
-                end_secs: 30,
-            },
-            YouTubeChapter {
-                title: "Drop".to_string(),
-                start_secs: 30,
-                end_secs: 120,
-            },
-        ];
-        cache.store_yt_chapters(55, chs.clone());
-        let retrieved = cache.get_yt_chapters(55);
-        assert_eq!(retrieved, Some(chs));
-        assert_eq!(cache.get_yt_chapters(999), None);
-    }
-
-    #[test]
     fn test_get_cached_video_file_id() {
         let cache = MediaCache::new();
         let url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ#clip=10-20";
@@ -825,12 +478,10 @@ mod tests {
             1000,
         );
 
-        // Exact match on height
         assert_eq!(
             cache.get_cached_video_file_id(url, Some(720)),
             Some(FileId("file_video_720".to_string()))
         );
-        // Fallback when height is None or different
         assert_eq!(
             cache.get_cached_video_file_id(url, None),
             Some(FileId("file_video_720".to_string()))
@@ -839,7 +490,6 @@ mod tests {
             cache.get_cached_video_file_id(url, Some(1080)),
             Some(FileId("file_video_720".to_string()))
         );
-        // Missing URL
         assert_eq!(
             cache.get_cached_video_file_id("https://youtu.be/other", None),
             None

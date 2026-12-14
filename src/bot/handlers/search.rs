@@ -1,4 +1,3 @@
-use std::sync::Arc;
 use teloxide::prelude::*;
 use teloxide::types::{InlineKeyboardMarkup, MessageId, ParseMode, ReplyParameters, UserId};
 
@@ -7,28 +6,26 @@ use crate::bot::views::{
     build_track_selection_keyboard, build_yt_selection_keyboard, format_ph_search_text,
     format_sc_search_text, format_ym_search_text, format_yt_search_text, SEARCH_PAGE_SIZE,
 };
-use crate::cache::MediaCache;
-use crate::config::Config;
+use crate::context::AppContext;
 use crate::pipeline::{process_and_send_media, MediaPipelineOptions};
 use crate::providers::pornhub::search_pornhub_videos;
 use crate::providers::soundcloud::search_soundcloud_tracks;
 use crate::providers::yandex::search_yandex_tracks;
 use crate::providers::youtube::search_youtube_videos;
-use crate::queue::QueueManager;
-use crate::settings::UserSettingsStore;
 
 pub async fn handle_yandex_search(
-    bot: &Bot,
+    ctx: &AppContext,
     chat_id: ChatId,
     reply_to: Option<MessageId>,
     existing_msg_id: Option<MessageId>,
     user_id: UserId,
     query: &str,
-    config: &Arc<Config>,
-    queue: &QueueManager,
-    cache: &MediaCache,
-    settings: &UserSettingsStore,
 ) -> ResponseResult<()> {
+    let bot = &ctx.bot;
+    let config = &ctx.config;
+    let search_cache = &ctx.search_cache;
+    let settings = &ctx.settings;
+
     if config.yandex_music_token.is_none() {
         let msg = "Поиск недоступен: YANDEX_MUSIC_TOKEN не настроен в .env файле.";
         if let Some(mid) = existing_msg_id {
@@ -68,7 +65,7 @@ pub async fn handle_yandex_search(
     .await
     {
         Ok(tracks) if tracks.is_empty() => {
-            let search_id = cache.store_search_query(query.to_string());
+            let search_id = search_cache.store_search_query(query.to_string());
             let _ = bot
                 .edit_message_text(
                     chat_id,
@@ -81,29 +78,14 @@ pub async fn handle_yandex_search(
         Ok(tracks) if tracks.len() == 1 => {
             let url = tracks[0].canonical_url();
             let _ = bot.delete_message(chat_id, status_msg_id).await;
-            let user_settings = settings.get(user_id);
-            let mut opts = MediaPipelineOptions::new(url);
+            let mut opts = MediaPipelineOptions::from_settings(url, &user_settings);
             opts.audio_only = true;
-            opts.speed = user_settings.default_speed.to_f32();
-            opts.ym_quality = user_settings.ym_quality;
-            opts.ym_uncensored = user_settings.ym_uncensored;
-            opts.send_as_document = user_settings.send_as_document;
-            process_and_send_media(
-                bot,
-                chat_id,
-                reply_to,
-                user_id,
-                opts,
-                config,
-                queue,
-                cache,
-            )
-            .await?;
+            process_and_send_media(ctx, chat_id, reply_to, user_id, opts).await?;
         }
         Ok(tracks) => {
             let total_pages = (tracks.len() + SEARCH_PAGE_SIZE - 1) / SEARCH_PAGE_SIZE;
             let total_pages = total_pages.max(1);
-            let search_id = cache.store_ym_search(query.to_string(), tracks.clone());
+            let search_id = search_cache.store_ym_search(query.to_string(), tracks.clone());
             let text = format_ym_search_text(query, 0, total_pages);
             let keyboard = build_track_selection_keyboard(search_id, &tracks, 0);
 
@@ -129,17 +111,17 @@ pub async fn handle_yandex_search(
 }
 
 pub async fn handle_soundcloud_search(
-    bot: &Bot,
+    ctx: &AppContext,
     chat_id: ChatId,
     reply_to: Option<MessageId>,
     existing_msg_id: Option<MessageId>,
     user_id: UserId,
     query: &str,
-    config: &Arc<Config>,
-    queue: &QueueManager,
-    cache: &MediaCache,
-    settings: &UserSettingsStore,
 ) -> ResponseResult<()> {
+    let bot = &ctx.bot;
+    let search_cache = &ctx.search_cache;
+    let settings = &ctx.settings;
+
     let status_msg_id = if let Some(mid) = existing_msg_id {
         let _ = bot
             .edit_message_text(chat_id, mid, format!("🔍 Ищу на SoundCloud: «{query}»..."))
@@ -158,7 +140,7 @@ pub async fn handle_soundcloud_search(
 
     match search_soundcloud_tracks(query).await {
         Ok(tracks) if tracks.is_empty() => {
-            let search_id = cache.store_search_query(query.to_string());
+            let search_id = search_cache.store_search_query(query.to_string());
             let _ = bot
                 .edit_message_text(
                     chat_id,
@@ -172,28 +154,14 @@ pub async fn handle_soundcloud_search(
             let url = tracks[0].url.clone();
             let _ = bot.delete_message(chat_id, status_msg_id).await;
             let user_settings = settings.get(user_id);
-            let mut opts = MediaPipelineOptions::new(url);
+            let mut opts = MediaPipelineOptions::from_settings(url, &user_settings);
             opts.audio_only = true;
-            opts.speed = user_settings.default_speed.to_f32();
-            opts.ym_quality = user_settings.ym_quality;
-            opts.ym_uncensored = user_settings.ym_uncensored;
-            opts.send_as_document = user_settings.send_as_document;
-            process_and_send_media(
-                bot,
-                chat_id,
-                reply_to,
-                user_id,
-                opts,
-                config,
-                queue,
-                cache,
-            )
-            .await?;
+            process_and_send_media(ctx, chat_id, reply_to, user_id, opts).await?;
         }
         Ok(tracks) => {
             let total_pages = (tracks.len() + SEARCH_PAGE_SIZE - 1) / SEARCH_PAGE_SIZE;
             let total_pages = total_pages.max(1);
-            let search_id = cache.store_sc_search(query.to_string(), tracks.clone());
+            let search_id = search_cache.store_sc_search(query.to_string(), tracks.clone());
             let text = format_sc_search_text(query, 0, total_pages);
             let keyboard = build_sc_selection_keyboard(search_id, &tracks, 0);
 
@@ -218,13 +186,15 @@ pub async fn handle_soundcloud_search(
 }
 
 pub async fn handle_youtube_search(
-    bot: &Bot,
+    ctx: &AppContext,
     chat_id: ChatId,
     reply_to: Option<MessageId>,
     existing_msg_id: Option<MessageId>,
     query: &str,
-    cache: &MediaCache,
 ) -> ResponseResult<()> {
+    let bot = &ctx.bot;
+    let search_cache = &ctx.search_cache;
+
     let status_msg_id = if let Some(mid) = existing_msg_id {
         let _ = bot
             .edit_message_text(chat_id, mid, format!("🔍 Ищу на YouTube: «{query}»..."))
@@ -243,7 +213,7 @@ pub async fn handle_youtube_search(
 
     match search_youtube_videos(query).await {
         Ok(videos) if videos.is_empty() => {
-            let search_id = cache.store_search_query(query.to_string());
+            let search_id = search_cache.store_search_query(query.to_string());
             let _ = bot
                 .edit_message_text(
                     chat_id,
@@ -256,7 +226,7 @@ pub async fn handle_youtube_search(
         Ok(videos) => {
             let total_pages = (videos.len() + SEARCH_PAGE_SIZE - 1) / SEARCH_PAGE_SIZE;
             let total_pages = total_pages.max(1);
-            let search_id = cache.store_yt_search(query.to_string(), videos.clone());
+            let search_id = search_cache.store_yt_search(query.to_string(), videos.clone());
             let text = format_yt_search_text(query, 0, total_pages);
             let keyboard = build_yt_selection_keyboard(search_id, &videos, 0);
 
@@ -281,12 +251,14 @@ pub async fn handle_youtube_search(
 }
 
 pub async fn handle_pornhub_search(
-    bot: &Bot,
+    ctx: &AppContext,
     chat_id: ChatId,
     reply_to: Option<MessageId>,
     query: &str,
-    cache: &MediaCache,
 ) -> ResponseResult<()> {
+    let bot = &ctx.bot;
+    let search_cache = &ctx.search_cache;
+
     match search_pornhub_videos(query).await {
         Ok(videos) if videos.is_empty() => {
             let mut req = bot.send_message(
@@ -301,7 +273,7 @@ pub async fn handle_pornhub_search(
         Ok(videos) => {
             let total_pages = (videos.len() + SEARCH_PAGE_SIZE - 1) / SEARCH_PAGE_SIZE;
             let total_pages = total_pages.max(1);
-            let search_id = cache.store_ph_search(query.to_string(), videos.clone());
+            let search_id = search_cache.store_ph_search(query.to_string(), videos.clone());
             let text = format_ph_search_text(query, 0, total_pages);
             let keyboard = build_ph_selection_keyboard(search_id, &videos, 0);
 

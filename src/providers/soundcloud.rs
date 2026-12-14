@@ -4,6 +4,8 @@ use std::collections::HashSet;
 use std::time::Duration;
 use tokio::process::Command;
 
+use crate::parsing::{format_duration_mmss, truncate_with_ellipsis};
+
 const MAX_SEARCH_RESULTS: usize = 30;
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -27,13 +29,7 @@ impl SoundcloudTrackInfo {
         };
 
         let base = format!("🎵 {uploader_str} — {}", self.title);
-        let max_base_chars = 54usize;
-        let truncated_base = if base.chars().count() > max_base_chars {
-            let s: String = base.chars().take(max_base_chars - 1).collect();
-            format!("{s}…")
-        } else {
-            base
-        };
+        let truncated_base = truncate_with_ellipsis(&base, 54);
 
         format!("{truncated_base}{dur}")
     }
@@ -194,12 +190,7 @@ async fn search_soundcloud_direct(query: &str) -> Result<Vec<SoundcloudTrackInfo
         let duration_str = item
             .get("duration")
             .and_then(|v| v.as_f64())
-            .map(|d_ms| {
-                let total_secs = (d_ms / 1000.0).round() as u64;
-                let mins = total_secs / 60;
-                let secs = total_secs % 60;
-                format!("{mins}:{secs:02}")
-            });
+            .map(|d_ms| format_duration_mmss((d_ms / 1000.0).round() as u64));
 
         results.push(SoundcloudTrackInfo {
             id,

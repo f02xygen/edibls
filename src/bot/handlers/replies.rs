@@ -1,20 +1,71 @@
-use std::sync::Arc;
 use teloxide::prelude::*;
 use teloxide::types::{MessageId, ParseMode, ReplyParameters, UserId};
 
 use crate::cache::MediaCache;
-use crate::config::Config;
+use crate::context::AppContext;
+use crate::media::SourceMedia;
 use crate::parsing::{
     extract_speed_modifier, extract_time_range, extract_url, is_audio_request,
     parse_media_modifiers,
 };
-use crate::pipeline::process_and_send_media;
-use crate::queue::QueueManager;
-use crate::settings::UserSettingsStore;
+use crate::pipeline::{process_and_send_media, MediaPipelineOptions};
 
 pub enum ReplyAction {
     Handled,
     NotHandled,
+}
+
+/// Extracts a downloadable Telegram `FileId` from a message (video, video note, audio, voice, or document).
+pub fn extract_source_media(msg: &Message) -> Option<SourceMedia> {
+    if let Some(v) = msg.video() {
+        return Some(SourceMedia::Video(v.file.id.clone()));
+    }
+    if let Some(vn) = msg.video_note() {
+        return Some(SourceMedia::Video(vn.file.id.clone()));
+    }
+    if let Some(a) = msg.audio() {
+        return Some(SourceMedia::Audio(a.file.id.clone()));
+    }
+    if let Some(vo) = msg.voice() {
+        return Some(SourceMedia::Audio(vo.file.id.clone()));
+    }
+    if let Some(doc) = msg.document() {
+        let is_audio = doc
+            .mime_type
+            .as_ref()
+            .map(|m| m.as_ref().starts_with("audio/"))
+            .unwrap_or(false)
+            || doc
+                .file_name
+                .as_ref()
+                .map(|n| {
+                    let lower = n.to_lowercase();
+                    lower.ends_with(".mp3")
+                        || lower.ends_with(".m4a")
+                        || lower.ends_with(".flac")
+                        || lower.ends_with(".wav")
+                        || lower.ends_with(".ogg")
+                })
+                .unwrap_or(false);
+
+        if is_audio {
+            return Some(SourceMedia::Audio(doc.file.id.clone()));
+        } else {
+            return Some(SourceMedia::Video(doc.file.id.clone()));
+        }
+    }
+    None
+}
+
+/// Recursively inspects a message and its replied parent chain for Telegram media.
+pub fn extract_source_media_recursive(msg: &Message) -> Option<SourceMedia> {
+    if let Some(src) = extract_source_media(msg) {
+        return Some(src);
+    }
+    if let Some(parent) = msg.reply_to_message() {
+        return extract_source_media_recursive(parent);
+    }
+    None
 }
 
 pub fn extract_url_from_reply(reply: &Message, cache: &MediaCache) -> Option<String> {
@@ -80,22 +131,22 @@ pub fn extract_url_from_reply(reply: &Message, cache: &MediaCache) -> Option<Str
 }
 
 pub async fn handle_reply(
-    bot: &Bot,
+    ctx: &AppContext,
     chat_id: ChatId,
     msg_id: MessageId,
     user_id: UserId,
     reply: &Message,
     trimmed: &str,
-    config: &Arc<Config>,
-    queue: &QueueManager,
-    cache: &MediaCache,
-    settings: &UserSettingsStore,
 ) -> ResponseResult<ReplyAction> {
+    let bot = &ctx.bot;
+    let config = &ctx.config;
+    let cache = &ctx.cache;
+    let settings = &ctx.settings;
     if extract_url(trimmed).is_some() {
         return Ok(ReplyAction::NotHandled);
     }
 
-    let source_media = crate::media::extract_source_media_recursive(reply);
+    let source_media = extract_source_media_recursive(reply);
     let raw_url_opt = extract_url_from_reply(reply, cache);
 
     if source_media.is_none() && raw_url_opt.is_none() {
@@ -232,31 +283,15 @@ pub async fn handle_reply(
                         .unwrap_or(false))
         };
 
-        let opts = crate::pipeline::MediaPipelineOptions {
-            url,
-            audio_only,
-            max_height: None,
-            time_range: final_tr,
-            speed: final_spd,
-            ym_quality: user_settings.ym_quality,
-            ym_uncensored: user_settings.ym_uncensored,
-            send_as_document: user_settings.send_as_document,
-            with_subway: final_subway,
-            source_media,
-            has_existing_subway,
-        };
+        let mut opts = MediaPipelineOptions::from_settings(url, &user_settings);
+        opts.audio_only = audio_only;
+        opts.time_range = final_tr;
+        opts.speed = final_spd;
+        opts.with_subway = final_subway;
+        opts.source_media = source_media;
+        opts.has_existing_subway = has_existing_subway;
 
-        process_and_send_media(
-            bot,
-            chat_id,
-            Some(msg_id),
-            user_id,
-            opts,
-            config,
-            queue,
-            cache,
-        )
-        .await?;
+        process_and_send_media(ctx, chat_id, Some(msg_id), user_id, opts).await?;
         return Ok(ReplyAction::Handled);
     }
 

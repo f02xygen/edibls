@@ -2,6 +2,8 @@ use anyhow::{Context, Result};
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use crate::parsing::truncate_with_ellipsis;
+
 const PORNHUB_SEARCH_URL: &str = "https://www.pornhub.com/video/search";
 const MAX_SEARCH_RESULTS: usize = 30;
 
@@ -14,11 +16,6 @@ pub struct PornhubVideoInfo {
 }
 
 impl PornhubVideoInfo {
-    #[allow(dead_code)]
-    pub fn canonical_url(&self) -> String {
-        format!("https://www.pornhub.com/view_video.php?viewkey={}", self.vkey)
-    }
-
     pub fn button_label(&self) -> String {
         let clean_title = decode_html_entities(&self.title);
         let duration_suffix = match &self.duration {
@@ -26,13 +23,7 @@ impl PornhubVideoInfo {
             _ => String::new(),
         };
 
-        let max_title_chars = 52usize;
-        let truncated_title = if clean_title.chars().count() > max_title_chars {
-            let s: String = clean_title.chars().take(max_title_chars - 1).collect();
-            format!("{s}…")
-        } else {
-            clean_title
-        };
+        let truncated_title = truncate_with_ellipsis(&clean_title, 52);
 
         format!("🔞 {truncated_title}{duration_suffix}")
     }

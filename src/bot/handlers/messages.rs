@@ -1,4 +1,3 @@
-use std::sync::Arc;
 use teloxide::prelude::*;
 use teloxide::types::{ParseMode, ReplyParameters};
 
@@ -8,25 +7,21 @@ use crate::bot::handlers::search::{
     handle_pornhub_search, handle_soundcloud_search, handle_yandex_search, handle_youtube_search,
 };
 use crate::bot::views::build_quality_selection_keyboard;
-use crate::cache::MediaCache;
-use crate::config::Config;
+use crate::context::AppContext;
 use crate::parsing::{
     extract_all_urls, extract_ph_search_query, extract_sc_search_query, extract_search_query,
     extract_speed_modifier, extract_time_range, extract_url, extract_yt_search_query,
     is_audio_request, parse_media_modifiers,
 };
 use crate::pipeline::{process_and_send_media, MediaPipelineOptions};
-use crate::queue::QueueManager;
-use crate::settings::{DefaultSearchProvider, QualityPreference, UserSettingsStore};
+use crate::settings::{DefaultSearchProvider, QualityPreference};
 
-pub async fn handle_message(
-    bot: Bot,
-    msg: Message,
-    config: Arc<Config>,
-    queue: QueueManager,
-    cache: MediaCache,
-    settings: UserSettingsStore,
-) -> ResponseResult<()> {
+pub async fn handle_message(ctx: &AppContext, msg: Message) -> ResponseResult<()> {
+    let bot = &ctx.bot;
+    let config = &ctx.config;
+    let cache = &ctx.cache;
+    let settings = &ctx.settings;
+
     let user_id = match &msg.from {
         Some(user) => user.id,
         None => return Ok(()),
@@ -36,39 +31,14 @@ pub async fn handle_message(
         let trimmed = text.trim();
 
         // 1. Try commands (/start, /help, /settings, etc.)
-        match handle_command(
-            &bot,
-            msg.chat.id,
-            msg.id,
-            user_id,
-            trimmed,
-            &config,
-            &queue,
-            &cache,
-            &settings,
-        )
-        .await?
-        {
+        match handle_command(ctx, msg.chat.id, msg.id, user_id, trimmed).await? {
             CommandAction::Handled => return Ok(()),
             CommandAction::NotACommand => {}
         }
 
         // 2. Try reply-to-media actions (timecodes, speed, #audio, subway)
         if let Some(reply) = msg.reply_to_message() {
-            match handle_reply(
-                &bot,
-                msg.chat.id,
-                msg.id,
-                user_id,
-                reply,
-                trimmed,
-                &config,
-                &queue,
-                &cache,
-                &settings,
-            )
-            .await?
-            {
+            match handle_reply(ctx, msg.chat.id, msg.id, user_id, reply, trimmed).await? {
                 ReplyAction::Handled => return Ok(()),
                 ReplyAction::NotHandled => {}
             }
@@ -76,29 +46,17 @@ pub async fn handle_message(
 
         // 3. Search commands with explicit query (/yt, /sc, /ph)
         if let Some(query) = extract_yt_search_query(trimmed) {
-            handle_youtube_search(&bot, msg.chat.id, Some(msg.id), None, query, &cache).await?;
+            handle_youtube_search(ctx, msg.chat.id, Some(msg.id), None, query).await?;
             return Ok(());
         }
 
         if let Some(query) = extract_sc_search_query(trimmed) {
-            handle_soundcloud_search(
-                &bot,
-                msg.chat.id,
-                Some(msg.id),
-                None,
-                user_id,
-                query,
-                &config,
-                &queue,
-                &cache,
-                &settings,
-            )
-            .await?;
+            handle_soundcloud_search(ctx, msg.chat.id, Some(msg.id), None, user_id, query).await?;
             return Ok(());
         }
 
         if let Some(query) = extract_ph_search_query(trimmed) {
-            handle_pornhub_search(&bot, msg.chat.id, Some(msg.id), query, &cache).await?;
+            handle_pornhub_search(ctx, msg.chat.id, Some(msg.id), query).await?;
             return Ok(());
         }
 
@@ -111,33 +69,12 @@ pub async fn handle_message(
                 .or_else(|| user_settings.default_speed.to_f32());
             for url in all_urls {
                 let (clean_url, tr_frag, speed_frag, subway_frag) = parse_media_modifiers(url);
-                let final_speed = speed.or(speed_frag);
-                let final_subway = with_subway || subway_frag;
-                let audio_only = is_audio_request(&clean_url, trimmed, user_settings.audio_only);
-                let opts = MediaPipelineOptions {
-                    url: clean_url,
-                    audio_only,
-                    max_height: None,
-                    time_range: tr_frag,
-                    speed: final_speed,
-                    ym_quality: user_settings.ym_quality,
-                    ym_uncensored: user_settings.ym_uncensored,
-                    send_as_document: user_settings.send_as_document,
-                    with_subway: final_subway,
-                    source_media: None,
-                    has_existing_subway: false,
-                };
-                let _ = process_and_send_media(
-                    &bot,
-                    msg.chat.id,
-                    Some(msg.id),
-                    user_id,
-                    opts,
-                    &config,
-                    &queue,
-                    &cache,
-                )
-                .await;
+                let mut opts = MediaPipelineOptions::from_settings(&clean_url, &user_settings);
+                opts.audio_only = is_audio_request(&clean_url, trimmed, user_settings.audio_only);
+                opts.time_range = tr_frag;
+                opts.speed = speed.or(speed_frag);
+                opts.with_subway = with_subway || subway_frag;
+                let _ = process_and_send_media(ctx, msg.chat.id, Some(msg.id), user_id, opts).await;
             }
             return Ok(());
         }
@@ -184,30 +121,12 @@ pub async fn handle_message(
                     .reply_parameters(ReplyParameters::new(msg.id))
                     .await?;
             } else {
-                let opts = MediaPipelineOptions {
-                    url: clean_url,
-                    audio_only,
-                    max_height: None,
-                    time_range,
-                    speed,
-                    ym_quality: user_settings.ym_quality,
-                    ym_uncensored: user_settings.ym_uncensored,
-                    send_as_document: user_settings.send_as_document,
-                    with_subway,
-                    source_media: None,
-                    has_existing_subway: false,
-                };
-                process_and_send_media(
-                    &bot,
-                    msg.chat.id,
-                    Some(msg.id),
-                    user_id,
-                    opts,
-                    &config,
-                    &queue,
-                    &cache,
-                )
-                .await?;
+                let mut opts = MediaPipelineOptions::from_settings(clean_url, &user_settings);
+                opts.audio_only = audio_only;
+                opts.time_range = time_range;
+                opts.speed = speed;
+                opts.with_subway = with_subway;
+                process_and_send_media(ctx, msg.chat.id, Some(msg.id), user_id, opts).await?;
             }
             return Ok(());
         } else if let Some(query) = extract_search_query(trimmed, msg.chat.is_private()) {
@@ -218,61 +137,26 @@ pub async fn handle_message(
                 || trimmed.starts_with("/search");
             let user_settings = settings.get(user_id);
             if is_explicit_ym {
-                handle_yandex_search(
-                    &bot,
-                    msg.chat.id,
-                    Some(msg.id),
-                    None,
-                    user_id,
-                    query,
-                    &config,
-                    &queue,
-                    &cache,
-                    &settings,
-                )
-                .await?;
+                handle_yandex_search(ctx, msg.chat.id, Some(msg.id), None, user_id, query).await?;
             } else {
                 match user_settings.default_search {
                     DefaultSearchProvider::Yandex => {
-                        handle_yandex_search(
-                            &bot,
-                            msg.chat.id,
-                            Some(msg.id),
-                            None,
-                            user_id,
-                            query,
-                            &config,
-                            &queue,
-                            &cache,
-                            &settings,
-                        )
-                        .await?;
+                        handle_yandex_search(ctx, msg.chat.id, Some(msg.id), None, user_id, query)
+                            .await?;
                     }
                     DefaultSearchProvider::SoundCloud => {
                         handle_soundcloud_search(
-                            &bot,
+                            ctx,
                             msg.chat.id,
                             Some(msg.id),
                             None,
                             user_id,
                             query,
-                            &config,
-                            &queue,
-                            &cache,
-                            &settings,
                         )
                         .await?;
                     }
                     DefaultSearchProvider::YouTube => {
-                        handle_youtube_search(
-                            &bot,
-                            msg.chat.id,
-                            Some(msg.id),
-                            None,
-                            query,
-                            &cache,
-                        )
-                        .await?;
+                        handle_youtube_search(ctx, msg.chat.id, Some(msg.id), None, query).await?;
                     }
                 }
             }

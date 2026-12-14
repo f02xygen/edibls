@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use crate::error::MediaError;
 use crate::ffmpeg::probe::probe_video_metadata;
 use crate::media::VideoFile;
 
@@ -21,9 +22,9 @@ pub async fn attach_subway_surfers(
     video_path: &Path,
     subway_asset_path: &Path,
     output_path: &Path,
-) -> Result<VideoFile, String> {
+) -> Result<VideoFile, MediaError> {
     if !subway_asset_path.exists() {
-        return Err("Файл геймплея Subway Surfers не найден в assets/subway_surfers.mp4".to_string());
+        return Err(MediaError::SubwayAssetMissing);
     }
 
     let (_w, h, dur, _) = probe_video_metadata(video_path).await;
@@ -63,10 +64,12 @@ pub async fn attach_subway_surfers(
         .kill_on_drop(true)
         .status()
         .await
-        .map_err(|e| format!("Ошибка запуска ffmpeg: {e}"))?;
+        .map_err(|e| MediaError::FfmpegSpawn(e.to_string()))?;
 
     if !status.success() || !output_path.exists() {
-        return Err("Не удалось сгенерировать видео с Subway Surfers".to_string());
+        return Err(MediaError::FfmpegFailed(
+            "Не удалось сгенерировать видео с Subway Surfers".to_string(),
+        ));
     }
 
     let (out_w, out_h, out_dur, out_thumb) = probe_video_metadata(output_path).await;

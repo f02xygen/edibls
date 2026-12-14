@@ -1,4 +1,5 @@
 use std::path::Path;
+use crate::error::MediaError;
 use crate::ffmpeg::probe::has_audio_stream;
 use crate::parsing::timestamps::TimeRange;
 
@@ -26,9 +27,11 @@ pub async fn process_media_cut_or_speed(
     speed: Option<f32>,
     is_audio: bool,
     output_path: &Path,
-) -> Result<(), String> {
+) -> Result<(), MediaError> {
     if !input_path.exists() {
-        return Err(format!("Исходный файл {:?} не существует", input_path));
+        return Err(MediaError::SourceMissing {
+            path: input_path.to_path_buf(),
+        });
     }
 
     let speed_mult = speed.unwrap_or(1.0);
@@ -37,9 +40,7 @@ pub async fn process_media_cut_or_speed(
 
     if !has_speed && !has_cut {
         if input_path != output_path {
-            tokio::fs::copy(input_path, output_path)
-                .await
-                .map_err(|e| format!("Ошибка копирования файла: {e}"))?;
+            tokio::fs::copy(input_path, output_path).await?;
         }
         return Ok(());
     }
@@ -103,10 +104,12 @@ pub async fn process_media_cut_or_speed(
             .kill_on_drop(true)
             .status()
             .await
-            .map_err(|e| format!("Ошибка запуска ffmpeg: {e}"))?;
+            .map_err(|e| MediaError::FfmpegSpawn(e.to_string()))?;
 
         if !status.success() || !output_path.exists() {
-            return Err("Не удалось обработать аудиофайл через ffmpeg".to_string());
+            return Err(MediaError::FfmpegFailed(
+                "Не удалось обработать аудиофайл через ffmpeg".to_string(),
+            ));
         }
         return Ok(());
     }
@@ -170,10 +173,12 @@ pub async fn process_media_cut_or_speed(
         .kill_on_drop(true)
         .status()
         .await
-        .map_err(|e| format!("Ошибка запуска ffmpeg: {e}"))?;
+        .map_err(|e| MediaError::FfmpegSpawn(e.to_string()))?;
 
     if !status.success() || !output_path.exists() {
-        return Err("Не удалось обработать видео через ffmpeg".to_string());
+        return Err(MediaError::FfmpegFailed(
+            "Не удалось обработать видео через ffmpeg".to_string(),
+        ));
     }
 
     Ok(())
@@ -186,13 +191,15 @@ pub async fn extract_audio_from_video(
     time_range: Option<&TimeRange>,
     speed: Option<f32>,
     output_path: &Path,
-) -> Result<(), String> {
+) -> Result<(), MediaError> {
     if !input_path.exists() {
-        return Err(format!("Исходный файл {:?} не существует", input_path));
+        return Err(MediaError::SourceMissing {
+            path: input_path.to_path_buf(),
+        });
     }
 
     if !has_audio_stream(input_path).await {
-        return Err("В этом видео нет аудиодорожки.".to_string());
+        return Err(MediaError::NoAudioTrack);
     }
 
     let speed_mult = speed.unwrap_or(1.0);
@@ -232,10 +239,12 @@ pub async fn extract_audio_from_video(
         .kill_on_drop(true)
         .status()
         .await
-        .map_err(|e| format!("Ошибка запуска ffmpeg при извлечении аудио: {e}"))?;
+        .map_err(|e| MediaError::FfmpegFailed(format!("Ошибка запуска ffmpeg при извлечении аудио: {e}")))?;
 
     if !status.success() || !output_path.exists() {
-        return Err("Не удалось извлечь аудио из видео через ffmpeg".to_string());
+        return Err(MediaError::FfmpegFailed(
+            "Не удалось извлечь аудио из видео через ffmpeg".to_string(),
+        ));
     }
 
     Ok(())
@@ -270,7 +279,7 @@ mod tests {
             return;
         }
 
-        let tr = crate::media::TimeRange {
+        let tr = TimeRange {
             start_secs: 1,
             end_secs: 2,
             raw_label: "1-2".to_string(),

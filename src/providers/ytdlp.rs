@@ -6,6 +6,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
 use crate::config::Config;
+use crate::error::YtDlpError;
 use crate::providers::pornhub::is_pornhub_url;
 
 #[derive(Debug, Clone)]
@@ -21,11 +22,11 @@ pub async fn download_media(
     url: &str,
     audio_only: bool,
     max_height: Option<u16>,
-    time_range: Option<&crate::media::TimeRange>,
+    time_range: Option<&crate::parsing::TimeRange>,
     temp_dir: &Path,
     config: &Config,
     progress: &Arc<AtomicU8>,
-) -> Result<DownloadedMedia, String> {
+) -> Result<DownloadedMedia, YtDlpError> {
     let mut candidate_heights: Vec<Option<u16>> = vec![max_height];
     if !audio_only {
         let start_h = max_height.unwrap_or(u16::MAX);
@@ -40,7 +41,7 @@ pub async fn download_media(
     let is_sc = crate::providers::soundcloud::is_soundcloud_url(url);
     let use_cookies = if is_yt || is_sc { false } else { config.cookies_path.is_some() };
 
-    let mut last_err = String::new();
+    let mut last_err = YtDlpError::DownloadFailed;
     for (idx, height_opt) in candidate_heights.into_iter().enumerate() {
         if idx > 0 {
             log::info!(
@@ -52,15 +53,16 @@ pub async fn download_media(
         }
         match run_ytdlp_once(url, audio_only, height_opt, time_range, temp_dir, config, progress, use_cookies).await {
             Ok(path) => return Ok(DownloadedMedia { path, was_clipped_by_ytdlp: time_range.is_some() }),
-            Err((err_msg, is_filesize_exceeded, is_auth_required)) => {
-                last_err = err_msg;
+            Err(err) => {
+                let is_filesize_exceeded = err.is_filesize_exceeded();
+                let is_auth_required = err.is_auth_required();
+                last_err = err;
                 if is_auth_required && is_yt && !use_cookies && config.cookies_path.is_some() {
                     log::info!("YouTube requested authentication for {}; retrying with cookies", url);
                     progress.store(0, Ordering::Relaxed);
-                    match run_ytdlp_once(url, audio_only, height_opt, time_range, temp_dir, config, progress, true).await {
-                        Ok(path) => return Ok(DownloadedMedia { path, was_clipped_by_ytdlp: time_range.is_some() }),
-                        Err((retry_err, _, _)) => return Err(retry_err),
-                    }
+                    return run_ytdlp_once(url, audio_only, height_opt, time_range, temp_dir, config, progress, true)
+                        .await
+                        .map(|path| DownloadedMedia { path, was_clipped_by_ytdlp: time_range.is_some() });
                 }
                 if use_cookies {
                     log::warn!("yt-dlp failed with cookies for {}; retrying without cookies: {}", url, last_err);
@@ -92,12 +94,12 @@ async fn run_ytdlp_once(
     url: &str,
     audio_only: bool,
     max_height: Option<u16>,
-    time_range: Option<&crate::media::TimeRange>,
+    time_range: Option<&crate::parsing::TimeRange>,
     temp_dir: &Path,
     config: &Config,
     progress: &Arc<AtomicU8>,
     use_cookies: bool,
-) -> Result<PathBuf, (String, bool, bool)> {
+) -> Result<PathBuf, YtDlpError> {
     log::info!(
         "Processing URL (audio_only={}, max_height={:?}, time_range={:?}): {}",
         audio_only,
@@ -248,7 +250,7 @@ async fn run_ytdlp_once(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| (format!("Failed to execute yt-dlp process: {e}"), false, false))?;
+        .map_err(|e| YtDlpError::Process(format!("Failed to execute yt-dlp process: {e}")))?;
 
     let stdout_pipe = child.stdout.take().expect("stdout piped");
     let stderr_pipe = child.stderr.take().expect("stderr piped");
@@ -336,7 +338,7 @@ async fn run_ytdlp_once(
     let status = child
         .wait()
         .await
-        .map_err(|e| (format!("Failed waiting for yt-dlp process: {e}"), false, false))?;
+        .map_err(|e| YtDlpError::Process(format!("Failed waiting for yt-dlp process: {e}")))?;
 
     ticker_task.abort();
     let stdout = stdout_task.await.unwrap_or_default();
@@ -358,14 +360,9 @@ async fn run_ytdlp_once(
                                 max_bytes
                             );
                             let _ = tokio::fs::remove_file(&path).await;
-                            return Err((
-                                format!(
-                                    "Размер файла превышает лимит в {} МБ",
-                                    config.max_filesize_mb
-                                ),
-                                true,
-                                false,
-                            ));
+                            return Err(YtDlpError::FilesizeExceeded {
+                                max_mb: config.max_filesize_mb,
+                            });
                         }
                     }
                     progress.store(100, Ordering::Relaxed);
@@ -380,35 +377,17 @@ async fn run_ytdlp_once(
     log::error!("yt-dlp execution failed or skipped: {}", combined.trim());
 
     if combined.contains("This video is DRM protected") || combined.contains("has_drm") {
-        Err((
-            "Этот трек защищён DRM (SoundCloud Go+) и недоступен для бесплатного скачивания.".to_string(),
-            false,
-            false,
-        ))
+        Err(YtDlpError::DrmProtected)
     } else if combined.contains("HTTP Error 404") && combined.contains("soundcloud") {
-        Err((
-            "Трек не найден на SoundCloud или был удалён.".to_string(),
-            false,
-            false,
-        ))
+        Err(YtDlpError::SoundCloudNotFound)
     } else if combined.contains("does not pass filter") && combined.contains("duration") {
-        Err((
-            format!(
-                "Видео слишком длинное (максимум {} минут)",
-                config.max_duration_secs / 60
-            ),
-            false,
-            false,
-        ))
+        Err(YtDlpError::DurationExceeded {
+            max_minutes: config.max_duration_secs / 60,
+        })
     } else if combined.contains("File is larger than max-filesize") {
-        Err((
-            format!(
-                "Размер файла превышает лимит в {} МБ",
-                config.max_filesize_mb
-            ),
-            true,
-            false,
-        ))
+        Err(YtDlpError::FilesizeExceeded {
+            max_mb: config.max_filesize_mb,
+        })
     } else {
         let is_auth_required = combined.contains("Sign in to confirm")
             || combined.contains("Sign in")
@@ -418,10 +397,10 @@ async fn run_ytdlp_once(
             || combined.contains("login")
             || combined.contains("bot");
 
-        Err((
-            "Не удалось скачать медиафайл по указанной ссылке".to_string(),
-            false,
-            is_auth_required,
-        ))
+        if is_auth_required {
+            Err(YtDlpError::AuthRequired)
+        } else {
+            Err(YtDlpError::DownloadFailed)
+        }
     }
 }

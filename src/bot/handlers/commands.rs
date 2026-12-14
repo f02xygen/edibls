@@ -1,17 +1,13 @@
-use std::sync::Arc;
 use teloxide::prelude::*;
 use teloxide::types::{MessageId, ParseMode, ReplyParameters, UserId};
 
 use crate::bot::views::{
     build_chapters_keyboard, build_settings_keyboard, build_settings_text, WELCOME_MESSAGE,
 };
-use crate::cache::MediaCache;
-use crate::config::Config;
-use crate::parsing::{extract_speed_modifier, extract_url, is_audio_request, parse_media_modifiers};
-use crate::pipeline::process_and_send_media;
+use crate::context::AppContext;
+use crate::parsing::{extract_speed_modifier, extract_url, parse_media_modifiers};
+use crate::pipeline::{process_and_send_media, MediaPipelineOptions};
 use crate::providers::youtube::fetch_youtube_chapters;
-use crate::queue::QueueManager;
-use crate::settings::UserSettingsStore;
 
 pub enum CommandAction {
     Handled,
@@ -19,67 +15,17 @@ pub enum CommandAction {
 }
 
 pub async fn handle_command(
-    bot: &Bot,
+    ctx: &AppContext,
     chat_id: ChatId,
     msg_id: MessageId,
     user_id: UserId,
     trimmed: &str,
-    config: &Arc<Config>,
-    queue: &QueueManager,
-    cache: &MediaCache,
-    settings: &UserSettingsStore,
 ) -> ResponseResult<CommandAction> {
-    if trimmed.starts_with("/start") {
-        let after_cmd = trimmed.strip_prefix("/start").unwrap_or("").trim();
-        let payload = if let Some((_mention, rest)) = after_cmd.split_once(' ') {
-            rest.trim()
-        } else if after_cmd.starts_with('@') {
-            ""
-        } else {
-            after_cmd
-        };
+    let bot = &ctx.bot;
+    let cache = &ctx.cache;
+    let settings = &ctx.settings;
 
-        if payload.starts_with("settings") {
-            let user_settings = settings.get(user_id);
-            bot.send_message(chat_id, build_settings_text(&user_settings))
-                .parse_mode(ParseMode::Html)
-                .reply_markup(build_settings_keyboard(&user_settings))
-                .reply_parameters(ReplyParameters::new(msg_id))
-                .await?;
-            return Ok(CommandAction::Handled);
-        }
-
-        if let Some(dl_id_str) = payload.strip_prefix("dl_") {
-            if let Ok(url_id) = dl_id_str.parse::<u64>() {
-                if let Some(url) = cache.resolve_url(url_id) {
-                    let user_settings = settings.get(user_id);
-                    let mut opts = crate::pipeline::MediaPipelineOptions::new(url);
-                    opts.speed = user_settings.default_speed.to_f32();
-                    opts.ym_quality = user_settings.ym_quality;
-                    opts.ym_uncensored = user_settings.ym_uncensored;
-                    opts.send_as_document = user_settings.send_as_document;
-                    opts.audio_only = is_audio_request(&opts.url, "", user_settings.audio_only);
-                    process_and_send_media(
-                        bot,
-                        chat_id,
-                        Some(msg_id),
-                        user_id,
-                        opts,
-                        config,
-                        queue,
-                        cache,
-                    )
-                    .await?;
-                    return Ok(CommandAction::Handled);
-                } else {
-                    bot.send_message(chat_id, "Ссылка устарела. Попробуй найти трек заново через инлайн-поиск.")
-                        .reply_parameters(ReplyParameters::new(msg_id))
-                        .await?;
-                    return Ok(CommandAction::Handled);
-                }
-            }
-        }
-
+    if trimmed == "/start" || trimmed.starts_with("/start ") || trimmed.starts_with("/start@") {
         bot.send_message(chat_id, WELCOME_MESSAGE)
             .parse_mode(ParseMode::Html)
             .reply_parameters(ReplyParameters::new(msg_id))
@@ -135,33 +81,14 @@ pub async fn handle_command(
         if let Some(raw_url) = extract_url(trimmed) {
             let (url, tr, spd, _) = parse_media_modifiers(raw_url);
             let user_settings = settings.get(user_id);
-            let speed = spd
+            let mut opts = MediaPipelineOptions::from_settings(url, &user_settings);
+            opts.audio_only = false;
+            opts.time_range = tr;
+            opts.speed = spd
                 .or_else(|| extract_speed_modifier(trimmed))
                 .or_else(|| user_settings.default_speed.to_f32());
-            let opts = crate::pipeline::MediaPipelineOptions {
-                url,
-                audio_only: false,
-                max_height: None,
-                time_range: tr,
-                speed,
-                ym_quality: user_settings.ym_quality,
-                ym_uncensored: user_settings.ym_uncensored,
-                send_as_document: user_settings.send_as_document,
-                with_subway: true,
-                source_media: None,
-                has_existing_subway: false,
-            };
-            process_and_send_media(
-                bot,
-                chat_id,
-                Some(msg_id),
-                user_id,
-                opts,
-                config,
-                queue,
-                cache,
-            )
-            .await?;
+            opts.with_subway = true;
+            process_and_send_media(ctx, chat_id, Some(msg_id), user_id, opts).await?;
             return Ok(CommandAction::Handled);
         } else {
             bot.send_message(
@@ -181,7 +108,7 @@ pub async fn handle_command(
     {
         if let Some(url) = extract_url(trimmed) {
             let url_id = cache.register_url(url);
-            let chapters = match cache.get_yt_chapters(url_id) {
+            let chapters = match ctx.search_cache.get_yt_chapters(url_id) {
                 Some(c) => c,
                 None => {
                     let wait_msg = bot
@@ -189,7 +116,7 @@ pub async fn handle_command(
                         .reply_parameters(ReplyParameters::new(msg_id))
                         .await?;
                     let fetched = fetch_youtube_chapters(url).await.unwrap_or_default();
-                    cache.store_yt_chapters(url_id, fetched.clone());
+                    ctx.search_cache.store_yt_chapters(url_id, fetched.clone());
                     let _ = bot.delete_message(chat_id, wait_msg.id).await;
                     fetched
                 }

@@ -172,6 +172,12 @@ pub fn build_settings_keyboard(settings: &UserSettings) -> InlineKeyboardMarkup 
         crate::settings::YandexQualityPreference::Lossless => "🎶 Я.Музыка: FLAC 💎",
     };
 
+    let ym_uncensored_label = if settings.ym_uncensored {
+        "🔞 Я.Музыка без цензуры: ВКЛ ✅"
+    } else {
+        "🔞 Я.Музыка без цензуры: ВЫКЛ ❌"
+    };
+
     let search_label = match settings.default_search {
         crate::settings::DefaultSearchProvider::Yandex => "🔍 Поиск в ЛС: Я.Музыка 🎶",
         crate::settings::DefaultSearchProvider::SoundCloud => "🔍 Поиск в ЛС: SoundCloud ☁️",
@@ -194,6 +200,7 @@ pub fn build_settings_keyboard(settings: &UserSettings) -> InlineKeyboardMarkup 
         vec![InlineKeyboardButton::callback(q_label, "settings:toggle:quality")],
         vec![InlineKeyboardButton::callback(speed_label, "settings:toggle:speed")],
         vec![InlineKeyboardButton::callback(ym_label, "settings:toggle:ym_quality")],
+        vec![InlineKeyboardButton::callback(ym_uncensored_label, "settings:toggle:ym_uncensored")],
         vec![InlineKeyboardButton::callback(search_label, "settings:toggle:search")],
         vec![InlineKeyboardButton::callback(audio_label, "settings:toggle:audio")],
         vec![InlineKeyboardButton::callback(doc_label, "settings:toggle:document")],

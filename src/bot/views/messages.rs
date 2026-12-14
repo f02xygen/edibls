@@ -32,6 +32,11 @@ pub fn build_settings_text(settings: &UserSettings) -> String {
         crate::settings::YandexQualityPreference::Optimal => "AAC 192 kbps ⚡ <i>(быстро, ~10 МБ)</i>",
         crate::settings::YandexQualityPreference::Lossless => "FLAC 💎 <i>(lossless, ~70 МБ)</i>",
     };
+    let ym_uncensored_desc = if settings.ym_uncensored {
+        "<b>Включён</b> 🔞 <i>(подмена зацензуренных и удалённых треков)</i>"
+    } else {
+        "Выключен <i>(обычный каталог Яндекс Музыки)</i>"
+    };
     let doc_desc = if settings.send_as_document {
         "<b>Включена</b> <i>(без сжатия Telegram)</i>"
     } else {
@@ -48,6 +53,7 @@ pub fn build_settings_text(settings: &UserSettings) -> String {
         🎬 <b>Качество видео:</b> {q_desc}\n\
         ⚡ <b>Скорость по умолчанию:</b> {}\n\
         🎶 <b>Яндекс Музыка:</b> {ym_desc}\n\
+        🔞 <b>Я.Музыка без цензуры:</b> {ym_uncensored_desc}\n\
         🔍 <b>Поиск в ЛС:</b> {search_desc}\n\
         🎵 <b>Только аудио:</b> {a_desc}\n\
         📎 <b>Отправка файлом:</b> {doc_desc}\n\n\

@@ -199,6 +199,10 @@ async fn main() {
     let cache = MediaCache::load_or_create(&config.cache_path);
     let settings = UserSettingsStore::load_or_create(&config.settings_path);
 
+    tokio::spawn(async {
+        crate::providers::fcensor::warmup().await;
+    });
+
     let commands = vec![
         teloxide::types::BotCommand::new("yt", "Поиск видео и музыки на YouTube"),
         teloxide::types::BotCommand::new("sc", "Поиск треков на SoundCloud"),

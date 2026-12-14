@@ -105,7 +105,7 @@ pub async fn handle_inline_query(
         match target {
             InlineTargetProvider::Yandex => {
                 if let Ok(tracks) = search_yandex_tracks(query_text, config.yandex_music_token.as_deref()).await {
-                    res.extend(format_yandex_results(&tracks, &cache, user_settings.inline_instant_cached, bot_username, config.yandex_music_token.as_deref()).await);
+                    res.extend(format_yandex_results(&tracks, &cache, user_settings.inline_instant_cached, user_settings.ym_uncensored, bot_username, config.yandex_music_token.as_deref()).await);
                 }
             }
             InlineTargetProvider::SoundCloud => {
@@ -151,7 +151,7 @@ pub async fn handle_inline_query(
                         match user_settings.default_search {
                             DefaultSearchProvider::Yandex => {
                                 if let Ok(tracks) = search_yandex_tracks(query_text, config.yandex_music_token.as_deref()).await {
-                                    res.extend(format_yandex_results(&tracks, &cache, user_settings.inline_instant_cached, bot_username, config.yandex_music_token.as_deref()).await);
+                                    res.extend(format_yandex_results(&tracks, &cache, user_settings.inline_instant_cached, user_settings.ym_uncensored, bot_username, config.yandex_music_token.as_deref()).await);
                                 }
                             }
                             DefaultSearchProvider::SoundCloud => {
@@ -168,7 +168,7 @@ pub async fn handle_inline_query(
                     }
                     InlineProviderPreference::Yandex => {
                         if let Ok(tracks) = search_yandex_tracks(query_text, config.yandex_music_token.as_deref()).await {
-                            res.extend(format_yandex_results(&tracks, &cache, user_settings.inline_instant_cached, bot_username, config.yandex_music_token.as_deref()).await);
+                            res.extend(format_yandex_results(&tracks, &cache, user_settings.inline_instant_cached, user_settings.ym_uncensored, bot_username, config.yandex_music_token.as_deref()).await);
                         }
                     }
                     InlineProviderPreference::SoundCloud => {
@@ -187,7 +187,7 @@ pub async fn handle_inline_query(
                         let (ym_res, yt_res) = tokio::join!(ym_fut, yt_fut);
 
                         let ym_items = match ym_res {
-                            Ok(t) => format_yandex_results(&t, &cache, user_settings.inline_instant_cached, bot_username, config.yandex_music_token.as_deref()).await,
+                            Ok(t) => format_yandex_results(&t, &cache, user_settings.inline_instant_cached, user_settings.ym_uncensored, bot_username, config.yandex_music_token.as_deref()).await,
                             Err(_) => Vec::new(),
                         };
                         let yt_items = match yt_res {
@@ -323,18 +323,21 @@ async fn format_yandex_results(
     tracks: &[YandexTrackInfo],
     cache: &MediaCache,
     instant_cached: bool,
+    ym_uncensored: bool,
     bot_username: &str,
     ym_token: Option<&str>,
 ) -> Vec<InlineQueryResult> {
     let mut results: Vec<(usize, InlineQueryResult)> = Vec::with_capacity(tracks.len());
     let mut uncached_indices = Vec::new();
+    let mut force_article_indices = Vec::new();
 
     for (idx, track) in tracks.iter().enumerate() {
         let url = track.canonical_url();
+        let has_fc = ym_uncensored && crate::providers::fcensor::has_replacement(&track.id).await;
 
         // 1. Check cache for instant delivery
         if instant_cached {
-            if let Some(file_id) = cache.get_cached_audio_file_id(&url) {
+            if let Some(file_id) = cache.get_cached_audio_file_id_with_uncensored(&url, has_fc) {
                 let cached_audio = InlineQueryResultCachedAudio::new(
                     format!("ym_{}_{}", track.id, idx),
                     file_id,
@@ -344,11 +347,15 @@ async fn format_yandex_results(
             }
         }
 
-        uncached_indices.push(idx);
+        if has_fc {
+            force_article_indices.push(idx);
+        } else {
+            uncached_indices.push(idx);
+        }
     }
 
-    // 2. For top uncached tracks (up to 8), fetch direct MP3 stream URLs concurrently
-    let direct_fetch_limit = 8;
+    // 2. For top uncached tracks (up to 8), fetch direct MP3 stream URLs concurrently (only when token is present)
+    let direct_fetch_limit = if ym_token.is_some() { 8 } else { 0 };
     let (to_resolve, remaining) = if uncached_indices.len() > direct_fetch_limit {
         uncached_indices.split_at(direct_fetch_limit)
     } else {
@@ -407,7 +414,7 @@ async fn format_yandex_results(
         results.push((idx, InlineQueryResult::Article(article)));
     }
 
-    for &idx in remaining {
+    for &idx in remaining.iter().chain(force_article_indices.iter()) {
         let track = &tracks[idx];
         let artists_str = if track.artists.is_empty() {
             "Неизвестный исполнитель".to_string()
@@ -602,7 +609,7 @@ mod tests {
         };
 
         // 1. Uncached track -> Article card with cover thumbnail (since no token in test)
-        let results_uncached = format_yandex_results(&[track.clone()], &cache, true, "test_bot", None).await;
+        let results_uncached = format_yandex_results(&[track.clone()], &cache, true, false, "test_bot", None).await;
         assert_eq!(results_uncached.len(), 1);
         match &results_uncached[0] {
             InlineQueryResult::Article(article) => {
@@ -630,7 +637,7 @@ mod tests {
             5000,
         );
 
-        let results_cached = format_yandex_results(&[track.clone()], &cache, true, "test_bot", None).await;
+        let results_cached = format_yandex_results(&[track.clone()], &cache, true, false, "test_bot", None).await;
         assert_eq!(results_cached.len(), 1);
         match &results_cached[0] {
             InlineQueryResult::CachedAudio(audio) => {
@@ -640,7 +647,7 @@ mod tests {
         }
 
         // 3. Cached track with instant_cached = false -> Fallback Article
-        let results_cached_disabled = format_yandex_results(&[track], &cache, false, "test_bot", None).await;
+        let results_cached_disabled = format_yandex_results(&[track], &cache, false, false, "test_bot", None).await;
         assert_eq!(results_cached_disabled.len(), 1);
         assert!(matches!(results_cached_disabled[0], InlineQueryResult::Article(_)));
     }

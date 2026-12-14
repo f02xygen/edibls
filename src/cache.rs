@@ -38,6 +38,8 @@ struct PersistedMediaItem {
     max_height: Option<u16>,
     #[serde(default)]
     send_as_document: bool,
+    #[serde(default)]
+    uncensored: bool,
     media: CachedMedia,
     size_bytes: u64,
 }
@@ -167,8 +169,8 @@ pub fn normalize_media_url(raw_url: &str) -> String {
 
 #[derive(Default)]
 struct CacheState {
-    media: HashMap<(String, bool, Option<u16>, bool), CacheEntry>,
-    media_order: VecDeque<(String, bool, Option<u16>, bool)>,
+    media: HashMap<(String, bool, Option<u16>, bool, bool), CacheEntry>,
+    media_order: VecDeque<(String, bool, Option<u16>, bool, bool)>,
     total_bytes: u64,
     url_to_id: HashMap<String, u64>,
     id_to_url: HashMap<u64, String>,
@@ -209,7 +211,13 @@ impl MediaCache {
                     Ok(persisted) => {
                         next_id = persisted.next_id.max(1);
                         for item in persisted.media_items {
-                            let key = (item.url, item.audio_only, item.max_height, item.send_as_document);
+                            let key = (
+                                item.url,
+                                item.audio_only,
+                                item.max_height,
+                                item.send_as_document,
+                                item.uncensored,
+                            );
                             state.total_bytes = state.total_bytes.saturating_add(item.size_bytes);
                             state.media_order.push_back(key.clone());
                             state.media.insert(
@@ -274,6 +282,7 @@ impl MediaCache {
                     audio_only: key.1,
                     max_height: key.2,
                     send_as_document: key.3,
+                    uncensored: key.4,
                     media: entry.media.clone(),
                     size_bytes: entry.size_bytes,
                 })
@@ -314,12 +323,25 @@ impl MediaCache {
     }
 
     /// Retrieves cached Telegram `FileId`(s) for the given URL, mode (`audio_only`), resolution (`max_height`), and format (`send_as_document`).
+    #[allow(dead_code)]
     pub fn get(&self, url: &str, audio_only: bool, max_height: Option<u16>, send_as_document: bool) -> Option<CachedMedia> {
+        self.get_with_uncensored(url, audio_only, max_height, send_as_document, false)
+    }
+
+    /// Retrieves cached Telegram `FileId`(s) taking `uncensored` mode into account.
+    pub fn get_with_uncensored(
+        &self,
+        url: &str,
+        audio_only: bool,
+        max_height: Option<u16>,
+        send_as_document: bool,
+        uncensored: bool,
+    ) -> Option<CachedMedia> {
         let normalized = normalize_media_url(url);
         let state = self.inner.lock().ok()?;
         state
             .media
-            .get(&(normalized, audio_only, max_height, send_as_document))
+            .get(&(normalized, audio_only, max_height, send_as_document, uncensored))
             .map(|entry| entry.media.clone())
     }
 
@@ -328,7 +350,7 @@ impl MediaCache {
         let normalized = normalize_media_url(url);
         let state = self.inner.lock().ok()?;
         let mut fallback = None;
-        for ((entry_url, audio_only, height, _), entry) in &state.media {
+        for ((entry_url, audio_only, height, _, _), entry) in &state.media {
             if !audio_only && entry_url == &normalized {
                 if let CachedMedia::Video(ref fid) = entry.media {
                     if *height == preferred_height {
@@ -345,10 +367,15 @@ impl MediaCache {
 
     /// Looks up any cached audio `FileId` for the given URL.
     pub fn get_cached_audio_file_id(&self, url: &str) -> Option<FileId> {
+        self.get_cached_audio_file_id_with_uncensored(url, false)
+    }
+
+    /// Looks up any cached audio `FileId` for the given URL and `uncensored` mode.
+    pub fn get_cached_audio_file_id_with_uncensored(&self, url: &str, uncensored: bool) -> Option<FileId> {
         let normalized = normalize_media_url(url);
         let state = self.inner.lock().ok()?;
-        for ((entry_url, audio_only, _, _), entry) in &state.media {
-            if *audio_only && entry_url == &normalized {
+        for ((entry_url, audio_only, _, _, entry_uncensored), entry) in &state.media {
+            if *audio_only && *entry_uncensored == uncensored && entry_url == &normalized {
                 if let CachedMedia::Audio(ref fids) = entry.media {
                     if let Some(first) = fids.first() {
                         return Some(first.clone());
@@ -361,6 +388,7 @@ impl MediaCache {
 
     /// Stores Telegram `FileId`(s) for the given URL, mode (`audio_only`), resolution (`max_height`), and format (`send_as_document`),
     /// evicting the earliest entries once the 5 GB or entry limit is reached.
+    #[allow(dead_code)]
     pub fn insert(
         &self,
         url: &str,
@@ -370,9 +398,23 @@ impl MediaCache {
         media: CachedMedia,
         size_bytes: u64,
     ) {
+        self.insert_with_uncensored(url, audio_only, max_height, send_as_document, false, media, size_bytes);
+    }
+
+    /// Stores Telegram `FileId`(s) with explicit `uncensored` mode flag.
+    pub fn insert_with_uncensored(
+        &self,
+        url: &str,
+        audio_only: bool,
+        max_height: Option<u16>,
+        send_as_document: bool,
+        uncensored: bool,
+        media: CachedMedia,
+        size_bytes: u64,
+    ) {
         let normalized = normalize_media_url(url);
         if let Ok(mut state) = self.inner.lock() {
-            let key = (normalized, audio_only, max_height, send_as_document);
+            let key = (normalized, audio_only, max_height, send_as_document, uncensored);
 
             if let Some(old) = state.media.remove(&key) {
                 state.total_bytes = state.total_bytes.saturating_sub(old.size_bytes);
@@ -828,6 +870,56 @@ mod tests {
         assert_eq!(
             cache.get_cached_audio_file_id("https://youtu.be/missing"),
             None
+        );
+    }
+
+    #[test]
+    fn test_uncensored_cache_separation_and_backwards_compat() {
+        let tmp = NamedTempFile::new().unwrap();
+        let legacy_json = r#"{
+            "next_id": 2,
+            "media_items": [
+                {
+                    "url": "https://music.yandex.ru/track/123",
+                    "audio_only": true,
+                    "max_height": null,
+                    "send_as_document": false,
+                    "media": {"Audio": ["legacy_fid"]},
+                    "size_bytes": 1000
+                }
+            ],
+            "url_items": []
+        }"#;
+        std::fs::write(tmp.path(), legacy_json).unwrap();
+
+        let cache = MediaCache::load_or_create(tmp.path());
+        let url = "https://music.yandex.ru/track/123";
+        assert_eq!(
+            cache.get_with_uncensored(url, true, None, false, false),
+            Some(CachedMedia::Audio(vec![FileId::from("legacy_fid")]))
+        );
+        assert_eq!(
+            cache.get_with_uncensored(url, true, None, false, true),
+            None
+        );
+
+        cache.insert_with_uncensored(
+            url,
+            true,
+            None,
+            false,
+            true,
+            CachedMedia::Audio(vec![FileId::from("uncensored_fid")]),
+            2000,
+        );
+
+        assert_eq!(
+            cache.get_cached_audio_file_id_with_uncensored(url, false),
+            Some(FileId::from("legacy_fid"))
+        );
+        assert_eq!(
+            cache.get_cached_audio_file_id_with_uncensored(url, true),
+            Some(FileId::from("uncensored_fid"))
         );
     }
 }

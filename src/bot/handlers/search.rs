@@ -79,6 +79,7 @@ pub async fn handle_yandex_search(
             opts.audio_only = true;
             opts.speed = user_settings.default_speed.to_f32();
             opts.ym_quality = user_settings.ym_quality;
+            opts.ym_uncensored = user_settings.ym_uncensored;
             opts.send_as_document = user_settings.send_as_document;
             process_and_send_media(
                 bot,
@@ -168,6 +169,7 @@ pub async fn handle_soundcloud_search(
             opts.audio_only = true;
             opts.speed = user_settings.default_speed.to_f32();
             opts.ym_quality = user_settings.ym_quality;
+            opts.ym_uncensored = user_settings.ym_uncensored;
             opts.send_as_document = user_settings.send_as_document;
             process_and_send_media(
                 bot,

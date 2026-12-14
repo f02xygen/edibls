@@ -167,6 +167,7 @@ pub async fn handle_callback_action(
                 SettingsToggle::Quality => settings.toggle_quality(user_id),
                 SettingsToggle::Speed => settings.toggle_speed(user_id),
                 SettingsToggle::YmQuality => settings.toggle_ym_quality(user_id),
+                SettingsToggle::YmUncensored => settings.toggle_ym_uncensored(user_id),
                 SettingsToggle::DefaultSearch => settings.toggle_default_search(user_id),
                 SettingsToggle::AudioOnly => settings.toggle_audio_only(user_id),
                 SettingsToggle::SendAsDocument => settings.toggle_send_as_document(user_id),
@@ -191,6 +192,13 @@ pub async fn handle_callback_action(
                     crate::settings::YandexQualityPreference::Optimal => "Яндекс Музыка: AAC 192 kbps ⚡ (быстро)".to_string(),
                     crate::settings::YandexQualityPreference::Lossless => "Яндекс Музыка: FLAC 💎 (lossless)".to_string(),
                 },
+                SettingsToggle::YmUncensored => {
+                    if updated.ym_uncensored {
+                        "Я.Музыка без цензуры ВКЛЮЧЕНА 🔞".to_string()
+                    } else {
+                        "Я.Музыка без цензуры ВЫКЛЮЧЕНА ❌".to_string()
+                    }
+                }
                 SettingsToggle::DefaultSearch => match updated.default_search {
                     DefaultSearchProvider::Yandex => "Поиск по умолчанию: 🎶 Яндекс Музыка".to_string(),
                     DefaultSearchProvider::SoundCloud => "Поиск по умолчанию: ☁️ SoundCloud".to_string(),
@@ -284,6 +292,7 @@ pub async fn handle_callback_action(
                     time_range: None,
                     speed: None,
                     ym_quality: user_settings.ym_quality,
+                    ym_uncensored: user_settings.ym_uncensored,
                     send_as_document: user_settings.send_as_document,
                     with_subway: true,
                     source_media,
@@ -354,6 +363,7 @@ pub async fn handle_callback_action(
                     time_range: None,
                     speed: Some(speed),
                     ym_quality: user_settings.ym_quality,
+                    ym_uncensored: user_settings.ym_uncensored,
                     send_as_document: user_settings.send_as_document,
                     with_subway: false,
                     source_media,
@@ -469,6 +479,7 @@ pub async fn handle_callback_action(
                         time_range: Some(tr),
                         speed: spd,
                         ym_quality: user_settings.ym_quality,
+                        ym_uncensored: user_settings.ym_uncensored,
                         send_as_document: user_settings.send_as_document,
                         with_subway: sw,
                         source_media: None,
@@ -516,6 +527,7 @@ pub async fn handle_callback_action(
                     time_range: if source_media.is_some() { None } else { tr },
                     speed: if source_media.is_some() { None } else { spd },
                     ym_quality: user_settings.ym_quality,
+                    ym_uncensored: user_settings.ym_uncensored,
                     send_as_document: user_settings.send_as_document,
                     with_subway: false,
                     source_media,
@@ -568,6 +580,7 @@ pub async fn handle_callback_action(
                     time_range: tr,
                     speed: final_spd,
                     ym_quality: user_settings.ym_quality,
+                    ym_uncensored: user_settings.ym_uncensored,
                     send_as_document: user_settings.send_as_document,
                     with_subway: sw,
                     source_media: None,
@@ -702,6 +715,7 @@ pub async fn handle_callback_action(
                 opts.audio_only = true;
                 opts.speed = user_settings.default_speed.to_f32();
                 opts.ym_quality = user_settings.ym_quality;
+                opts.ym_uncensored = user_settings.ym_uncensored;
                 opts.send_as_document = user_settings.send_as_document;
                 crate::bot::process_and_send_media(bot, chat_id, reply_to, q.from.id, opts, config, queue, cache).await?;
             }

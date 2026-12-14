@@ -120,6 +120,24 @@ pub fn is_yandex_music_url(url: &str) -> bool {
     url.contains("music.yandex.") || url.contains("yandex.ru/music")
 }
 
+/// Extracts numeric Yandex Music track ID from a track or album/track URL.
+pub fn extract_yandex_track_id(url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(url.trim()).ok()?;
+    let host = parsed.host_str().unwrap_or("").to_lowercase();
+    if !host.contains("music.yandex.") && !host.contains("yandex.ru") {
+        return None;
+    }
+    let path = parsed.path();
+    let idx = path.find("/track/")?;
+    let track_part = &path[idx + "/track/".len()..];
+    let tid = track_part.split('/').next().unwrap_or("");
+    if !tid.is_empty() && tid.chars().all(|c| c.is_ascii_digit()) {
+        Some(tid.to_string())
+    } else {
+        None
+    }
+}
+
 fn ym_http_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
@@ -177,52 +195,81 @@ pub async fn search_yandex_tracks(
         req = req.header("Authorization", format!("OAuth {t}"));
     }
 
-    let resp = req
-        .send()
-        .await
-        .context("Failed to send search request to Yandex Music API")?
-        .error_for_status()
-        .context("Yandex Music search API returned an error status")?;
+    let (ym_res, fc_tracks) = tokio::join!(
+        req.send(),
+        crate::providers::fcensor::search_tracks(query, 15)
+    );
 
-    let parsed: SearchApiResponse = resp
-        .json()
-        .await
-        .context("Failed to parse Yandex Music search response JSON")?;
+    let mut tracks = Vec::new();
+    let mut seen_ids = HashSet::new();
+    let mut ym_error: Option<anyhow::Error> = None;
 
-    let raw_results = parsed
-        .result
-        .and_then(|r| r.tracks)
-        .map(|t| t.results)
-        .unwrap_or_default();
+    match ym_res {
+        Ok(resp) => match resp.error_for_status() {
+            Ok(ok_resp) => match ok_resp.json::<SearchApiResponse>().await {
+                Ok(parsed) => {
+                    let raw_results = parsed
+                        .result
+                        .and_then(|r| r.tracks)
+                        .map(|t| t.results)
+                        .unwrap_or_default();
 
-    let mut tracks = Vec::with_capacity(raw_results.len());
-    for raw in raw_results {
-        if raw.available == Some(false) {
-            continue;
+                    for raw in raw_results {
+                        let id = match &raw.id {
+                            serde_json::Value::Number(n) => n.to_string(),
+                            serde_json::Value::String(s) if !s.is_empty() => s.clone(),
+                            _ => continue,
+                        };
+                        if raw.available == Some(false)
+                            && !crate::providers::fcensor::has_replacement(&id).await
+                        {
+                            continue;
+                        }
+                        let Some(title) = raw.title.filter(|t| !t.trim().is_empty()) else {
+                            continue;
+                        };
+                        let artists: Vec<String> = raw
+                            .artists
+                            .into_iter()
+                            .filter_map(|a| a.name)
+                            .filter(|n| !n.trim().is_empty())
+                            .collect();
+
+                        if seen_ids.insert(id.clone()) {
+                            tracks.push(YandexTrackInfo {
+                                id,
+                                title,
+                                version: raw.version,
+                                artists,
+                                duration_ms: raw.duration_ms,
+                                cover_uri: raw.cover_uri,
+                            });
+                        }
+                    }
+                }
+                Err(e) => {
+                    ym_error = Some(anyhow!(e).context("Failed to parse Yandex Music search response JSON"));
+                }
+            },
+            Err(e) => {
+                ym_error = Some(anyhow!(e).context("Yandex Music search API returned an error status"));
+            }
+        },
+        Err(e) => {
+            ym_error = Some(anyhow!(e).context("Failed to send search request to Yandex Music API"));
         }
-        let id = match &raw.id {
-            serde_json::Value::Number(n) => n.to_string(),
-            serde_json::Value::String(s) if !s.is_empty() => s.clone(),
-            _ => continue,
-        };
-        let Some(title) = raw.title.filter(|t| !t.trim().is_empty()) else {
-            continue;
-        };
-        let artists: Vec<String> = raw
-            .artists
-            .into_iter()
-            .filter_map(|a| a.name)
-            .filter(|n| !n.trim().is_empty())
-            .collect();
+    }
 
-        tracks.push(YandexTrackInfo {
-            id,
-            title,
-            version: raw.version,
-            artists,
-            duration_ms: raw.duration_ms,
-            cover_uri: raw.cover_uri,
-        });
+    for fc in fc_tracks {
+        if seen_ids.insert(fc.id.clone()) {
+            tracks.push(fc);
+        }
+    }
+
+    if tracks.is_empty() {
+        if let Some(err) = ym_error {
+            return Err(err);
+        }
     }
 
     let filtered = filter_and_dedup_tracks(query, tracks);
@@ -687,5 +734,25 @@ mod tests {
         assert_eq!(results.len(), 2);
         assert_eq!(results[0].id, "100");
         assert_eq!(results[1].id, "102");
+    }
+
+    #[test]
+    fn test_extract_yandex_track_id() {
+        assert_eq!(
+            extract_yandex_track_id("https://music.yandex.ru/track/25168291"),
+            Some("25168291".to_string())
+        );
+        assert_eq!(
+            extract_yandex_track_id("https://music.yandex.ru/album/12345/track/67890?utm_source=web"),
+            Some("67890".to_string())
+        );
+        assert_eq!(
+            extract_yandex_track_id("https://music.yandex.ru/album/12345"),
+            None
+        );
+        assert_eq!(
+            extract_yandex_track_id("https://www.youtube.com/watch?v=123"),
+            None
+        );
     }
 }

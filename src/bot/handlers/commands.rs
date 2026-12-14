@@ -56,6 +56,7 @@ pub async fn handle_command(
                     let mut opts = crate::pipeline::MediaPipelineOptions::new(url);
                     opts.speed = user_settings.default_speed.to_f32();
                     opts.ym_quality = user_settings.ym_quality;
+                    opts.ym_uncensored = user_settings.ym_uncensored;
                     opts.send_as_document = user_settings.send_as_document;
                     opts.audio_only = is_audio_request(&opts.url, "", user_settings.audio_only);
                     process_and_send_media(
@@ -144,6 +145,7 @@ pub async fn handle_command(
                 time_range: tr,
                 speed,
                 ym_quality: user_settings.ym_quality,
+                ym_uncensored: user_settings.ym_uncensored,
                 send_as_document: user_settings.send_as_document,
                 with_subway: true,
                 source_media: None,

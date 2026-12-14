@@ -239,6 +239,7 @@ pub async fn handle_reply(
             time_range: final_tr,
             speed: final_spd,
             ym_quality: user_settings.ym_quality,
+            ym_uncensored: user_settings.ym_uncensored,
             send_as_document: user_settings.send_as_document,
             with_subway: final_subway,
             source_media,

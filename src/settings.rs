@@ -111,6 +111,8 @@ pub struct UserSettings {
     pub inline_instant_cached: bool, // Instant cached delivery (Audio/Video file)
     #[serde(default)]
     pub inline_allow_nsfw: bool, // Allow 18+ content in inline mode
+    #[serde(default = "default_true")]
+    pub ym_uncensored: bool, // Use FkCensorData uncensored/restored versions for Yandex Music
 }
 
 impl Default for UserSettings {
@@ -125,6 +127,7 @@ impl Default for UserSettings {
             inline_provider: InlineProviderPreference::default(),
             inline_instant_cached: true,
             inline_allow_nsfw: false,
+            ym_uncensored: true,
         }
     }
 }
@@ -298,6 +301,16 @@ impl UserSettingsStore {
         updated
     }
 
+    pub fn toggle_ym_uncensored(&self, user_id: UserId) -> UserSettings {
+        let mut guard = self.inner.lock().unwrap();
+        let entry = guard.entry(user_id.0).or_default();
+        entry.ym_uncensored = !entry.ym_uncensored;
+        let updated = *entry;
+        drop(guard);
+        self.save();
+        updated
+    }
+
     fn save(&self) {
         let guard = self.inner.lock().unwrap();
         match serde_json::to_string_pretty(&*guard) {
@@ -340,6 +353,7 @@ mod tests {
             inline_provider: InlineProviderPreference::UseDefaultSearch,
             inline_instant_cached: true,
             inline_allow_nsfw: false,
+            ym_uncensored: true,
         });
 
         let updated = store.toggle_audio_only(uid);
@@ -374,6 +388,9 @@ mod tests {
         let updated_nsfw = store.toggle_inline_allow_nsfw(uid);
         assert!(updated_nsfw.inline_allow_nsfw);
 
+        let updated_uncensored = store.toggle_ym_uncensored(uid);
+        assert!(!updated_uncensored.ym_uncensored);
+
         // Reload store from same file
         let reloaded = UserSettingsStore::load_or_create(tmp.path());
         assert_eq!(reloaded.get(uid).quality, QualityPreference::AskEveryTime);
@@ -385,5 +402,6 @@ mod tests {
         assert_eq!(reloaded.get(uid).inline_provider, InlineProviderPreference::Yandex);
         assert_eq!(reloaded.get(uid).inline_instant_cached, false);
         assert_eq!(reloaded.get(uid).inline_allow_nsfw, true);
+        assert_eq!(reloaded.get(uid).ym_uncensored, false);
     }
 }

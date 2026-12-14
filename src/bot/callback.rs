@@ -11,6 +11,7 @@ pub enum SettingsToggle {
     Quality,
     Speed,
     YmQuality,
+    YmUncensored,
     DefaultSearch,
     AudioOnly,
     SendAsDocument,
@@ -88,6 +89,7 @@ impl CallbackAction {
                 "toggle:quality" | "q:auto" | "q:manual" => Self::SettingsToggle(SettingsToggle::Quality),
                 "toggle:speed" => Self::SettingsToggle(SettingsToggle::Speed),
                 "toggle:ym_quality" | "ym:optimal" | "ym:lossless" => Self::SettingsToggle(SettingsToggle::YmQuality),
+                "toggle:ym_uncensored" => Self::SettingsToggle(SettingsToggle::YmUncensored),
                 "toggle:search" => Self::SettingsToggle(SettingsToggle::DefaultSearch),
                 "toggle:audio" => Self::SettingsToggle(SettingsToggle::AudioOnly),
                 "toggle:document" => Self::SettingsToggle(SettingsToggle::SendAsDocument),
@@ -328,6 +330,10 @@ mod tests {
         assert_eq!(
             CallbackAction::parse("settings:toggle:speed"),
             CallbackAction::SettingsToggle(SettingsToggle::Speed)
+        );
+        assert_eq!(
+            CallbackAction::parse("settings:toggle:ym_uncensored"),
+            CallbackAction::SettingsToggle(SettingsToggle::YmUncensored)
         );
         assert_eq!(
             CallbackAction::parse("settings:menu:inline"),

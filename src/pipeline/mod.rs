@@ -30,6 +30,7 @@ pub struct MediaPipelineOptions {
     pub time_range: Option<TimeRange>,
     pub speed: Option<f32>,
     pub ym_quality: YandexQualityPreference,
+    pub ym_uncensored: bool,
     pub send_as_document: bool,
     pub with_subway: bool,
     pub source_media: Option<SourceMedia>,
@@ -45,6 +46,7 @@ impl MediaPipelineOptions {
             time_range: None,
             speed: None,
             ym_quality: YandexQualityPreference::Optimal,
+            ym_uncensored: true,
             send_as_document: false,
             with_subway: false,
             source_media: None,
@@ -112,14 +114,25 @@ pub async fn process_and_send_media(
         || opts.source_media.is_some();
     let resulting_subway = opts.with_subway || opts.has_existing_subway;
 
+    let effective_uncensored = if opts.ym_uncensored && opts.source_media.is_none() {
+        if let Some(tid) = crate::providers::yandex::extract_yandex_track_id(&opts.url) {
+            crate::providers::fcensor::has_replacement(&tid).await
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
     // 1. Fast path: check file_id cache ONLY if clean original media with no source_media
     if !is_transformed && opts.source_media.is_none() {
         let cache_height = if opts.audio_only { None } else { opts.max_height };
-        if let Some(cached) = cache.get(
+        if let Some(cached) = cache.get_with_uncensored(
             &opts.url,
             opts.audio_only,
             cache_height,
             opts.send_as_document,
+            effective_uncensored,
         ) {
             log::info!(
                 "Fast path: serving from cache for {} (audio_only: {}, max_height: {:?}, doc: {})",
@@ -321,7 +334,10 @@ pub async fn process_and_send_media(
             }
         }
     } else if opts.source_media.is_none() && opts.audio_only && needs_transform {
-        if let Some(base_fid) = cache.get_cached_audio_file_id(&opts.url) {
+        if let Some(base_fid) = cache
+            .get_cached_audio_file_id_with_uncensored(&opts.url, effective_uncensored)
+            .or_else(|| cache.get_cached_audio_file_id(&opts.url))
+        {
             log::info!(
                 "Attempting to reuse cached base audio {:?} for {}",
                 base_fid,
@@ -596,6 +612,7 @@ pub async fn process_and_send_media(
                 opts.time_range.as_ref(),
                 opts.speed,
                 opts.ym_quality,
+                opts.ym_uncensored,
                 temp_dir.path(),
                 config,
                 &dl_progress,
@@ -949,11 +966,12 @@ pub async fn process_and_send_media(
 
             let should_cache = !is_transformed && opts.source_media.is_none();
             if should_cache && !uploaded_ids.is_empty() {
-                cache.insert(
+                cache.insert_with_uncensored(
                     &opts.url,
                     true,
                     opts.max_height,
                     opts.send_as_document,
+                    effective_uncensored,
                     CachedMedia::Audio(uploaded_ids),
                     total_size,
                 );
@@ -1163,6 +1181,7 @@ pub async fn process_and_send_media(
                             opts.time_range.as_ref(),
                             opts.speed,
                             opts.ym_quality,
+                            opts.ym_uncensored,
                             temp_dir.path(),
                             &fallback_cfg,
                             &dl_progress,

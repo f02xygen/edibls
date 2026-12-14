@@ -220,6 +220,39 @@ pub fn read_network_tx_bytes() -> u64 {
     total_tx
 }
 
+/// Applies time_range / speed transforms to a single downloaded `AudioTrack`, preserving fallback metadata.
+async fn transform_audio_track(
+    track: AudioTrack,
+    time_range: Option<&TimeRange>,
+    speed: Option<f32>,
+    temp_dir: &Path,
+) -> Result<Vec<AudioTrack>, String> {
+    if time_range.is_some() || speed.map(|s| (s - 1.0).abs() > 0.01).unwrap_or(false) {
+        let ext = track
+            .path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("mp3");
+        let out_p = temp_dir.join(format!("ym_cut_speed_0.{ext}"));
+        process_media_cut_or_speed(&track.path, time_range, speed, true, &out_p).await?;
+        let mut updated = process_tracks_blocking(vec![out_p]).await;
+        if let Some(first) = updated.first_mut() {
+            if first.title.is_none() {
+                first.title = track.title.clone();
+            }
+            if first.performer.is_none() {
+                first.performer = track.performer.clone();
+            }
+            if first.cover_path.is_none() {
+                first.cover_path = track.cover_path.clone();
+            }
+        }
+        Ok(updated)
+    } else {
+        Ok(vec![track])
+    }
+}
+
 /// High-level function to handle download and metadata parsing for any supported platform.
 pub async fn fetch_media(
     url: &str,
@@ -228,19 +261,70 @@ pub async fn fetch_media(
     time_range: Option<&TimeRange>,
     speed: Option<f32>,
     ym_quality: crate::settings::YandexQualityPreference,
+    ym_uncensored: bool,
     temp_dir: &Path,
     config: &Config,
     progress: &std::sync::Arc<std::sync::atomic::AtomicU8>,
 ) -> Result<MediaOutput, String> {
     if is_yandex_music_url(url) {
-        let token = config
-            .yandex_music_token
-            .as_deref()
-            .ok_or_else(|| "YANDEX_MUSIC_TOKEN не настроен в .env файле.".to_string())?;
+        let track_id_opt = crate::providers::yandex::extract_yandex_track_id(url);
+        let fcensor_entry = if let Some(ref tid) = track_id_opt {
+            crate::providers::fcensor::get_replacement(tid).await
+        } else {
+            None
+        };
 
-        let files = download_yandex_track(url, token, ym_quality, temp_dir, config, progress)
-            .await
-            .map_err(|e| e.to_string())?;
+        if ym_uncensored {
+            if let Some(ref entry) = fcensor_entry {
+                match crate::providers::fcensor::download_fcensor_track(entry, temp_dir, progress).await {
+                    Ok(track) => {
+                        let tracks = transform_audio_track(track, time_range, speed, temp_dir).await?;
+                        return Ok(MediaOutput::Audio(tracks));
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "FkCensorData download failed for track {}, falling back to Yandex Music: {}",
+                            entry.track_id,
+                            e
+                        );
+                    }
+                }
+            }
+        }
+
+        let files = match config.yandex_music_token.as_deref() {
+            Some(token) => match download_yandex_track(url, token, ym_quality, temp_dir, config, progress).await {
+                Ok(f) => f,
+                Err(ym_err) => {
+                    if let Some(ref entry) = fcensor_entry {
+                        log::warn!(
+                            "Yandex Music download failed ({}), using FkCensorData fallback for track {}",
+                            ym_err,
+                            entry.track_id
+                        );
+                        if let Ok(track) =
+                            crate::providers::fcensor::download_fcensor_track(entry, temp_dir, progress).await
+                        {
+                            let tracks = transform_audio_track(track, time_range, speed, temp_dir).await?;
+                            return Ok(MediaOutput::Audio(tracks));
+                        }
+                    }
+                    return Err(ym_err.to_string());
+                }
+            },
+            None => {
+                if let Some(ref entry) = fcensor_entry {
+                    match crate::providers::fcensor::download_fcensor_track(entry, temp_dir, progress).await {
+                        Ok(track) => {
+                            let tracks = transform_audio_track(track, time_range, speed, temp_dir).await?;
+                            return Ok(MediaOutput::Audio(tracks));
+                        }
+                        Err(e) => return Err(e.to_string()),
+                    }
+                }
+                return Err("YANDEX_MUSIC_TOKEN не настроен в .env файле.".to_string());
+            }
+        };
 
         progress.store(95, std::sync::atomic::Ordering::Relaxed);
 

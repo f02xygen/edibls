@@ -195,7 +195,7 @@ mod tests {
     fn test_build_settings_keyboard_and_text() {
         let mut settings = UserSettings::default();
         let kb = build_settings_keyboard(&settings);
-        assert_eq!(kb.inline_keyboard.len(), 8);
+        assert_eq!(kb.inline_keyboard.len(), 9);
         assert_eq!(kb.inline_keyboard[0].len(), 1);
         assert_eq!(kb.inline_keyboard[0][0].text, "🎬 Качество видео: Авто ⚡");
 
@@ -206,23 +206,27 @@ mod tests {
         assert_eq!(kb.inline_keyboard[2][0].text, "🎶 Я.Музыка: AAC 192k ⚡");
 
         assert_eq!(kb.inline_keyboard[3].len(), 1);
-        assert_eq!(kb.inline_keyboard[3][0].text, "🔍 Поиск в ЛС: Я.Музыка 🎶");
+        assert_eq!(kb.inline_keyboard[3][0].text, "🔞 Я.Музыка без цензуры: ВКЛ ✅");
 
         assert_eq!(kb.inline_keyboard[4].len(), 1);
-        assert_eq!(kb.inline_keyboard[4][0].text, "🎵 Только аудио: ВЫКЛ ❌");
+        assert_eq!(kb.inline_keyboard[4][0].text, "🔍 Поиск в ЛС: Я.Музыка 🎶");
 
         assert_eq!(kb.inline_keyboard[5].len(), 1);
-        assert_eq!(kb.inline_keyboard[5][0].text, "📎 Отправка файлом: ВЫКЛ ❌");
+        assert_eq!(kb.inline_keyboard[5][0].text, "🎵 Только аудио: ВЫКЛ ❌");
 
         assert_eq!(kb.inline_keyboard[6].len(), 1);
-        assert_eq!(kb.inline_keyboard[6][0].text, "🌐 Инлайн-режим (@bot) ⚙️");
+        assert_eq!(kb.inline_keyboard[6][0].text, "📎 Отправка файлом: ВЫКЛ ❌");
 
         assert_eq!(kb.inline_keyboard[7].len(), 1);
-        assert_eq!(kb.inline_keyboard[7][0].text, "✖️ Закрыть");
+        assert_eq!(kb.inline_keyboard[7][0].text, "🌐 Инлайн-режим (@bot) ⚙️");
+
+        assert_eq!(kb.inline_keyboard[8].len(), 1);
+        assert_eq!(kb.inline_keyboard[8][0].text, "✖️ Закрыть");
 
         settings.quality = QualityPreference::AskEveryTime;
         settings.default_speed = crate::settings::SpeedPreference::Faster15;
         settings.ym_quality = crate::settings::YandexQualityPreference::Lossless;
+        settings.ym_uncensored = false;
         settings.default_search = DefaultSearchProvider::SoundCloud;
         settings.audio_only = true;
         settings.send_as_document = true;
@@ -234,13 +238,15 @@ mod tests {
         assert_eq!(kb_custom.inline_keyboard[2].len(), 1);
         assert_eq!(kb_custom.inline_keyboard[2][0].text, "🎶 Я.Музыка: FLAC 💎");
         assert_eq!(kb_custom.inline_keyboard[3].len(), 1);
-        assert_eq!(kb_custom.inline_keyboard[3][0].text, "🔍 Поиск в ЛС: SoundCloud ☁️");
+        assert_eq!(kb_custom.inline_keyboard[3][0].text, "🔞 Я.Музыка без цензуры: ВЫКЛ ❌");
         assert_eq!(kb_custom.inline_keyboard[4].len(), 1);
-        assert_eq!(kb_custom.inline_keyboard[4][0].text, "🎵 Только аудио: ВКЛ ✅");
+        assert_eq!(kb_custom.inline_keyboard[4][0].text, "🔍 Поиск в ЛС: SoundCloud ☁️");
         assert_eq!(kb_custom.inline_keyboard[5].len(), 1);
-        assert_eq!(kb_custom.inline_keyboard[5][0].text, "📎 Отправка файлом: ВКЛ ✅");
+        assert_eq!(kb_custom.inline_keyboard[5][0].text, "🎵 Только аудио: ВКЛ ✅");
         assert_eq!(kb_custom.inline_keyboard[6].len(), 1);
-        assert_eq!(kb_custom.inline_keyboard[6][0].text, "🌐 Инлайн-режим (@bot) ⚙️");
+        assert_eq!(kb_custom.inline_keyboard[6][0].text, "📎 Отправка файлом: ВКЛ ✅");
+        assert_eq!(kb_custom.inline_keyboard[7].len(), 1);
+        assert_eq!(kb_custom.inline_keyboard[7][0].text, "🌐 Инлайн-режим (@bot) ⚙️");
 
         let text = build_settings_text(&settings);
         assert!(text.contains("Вручную"));

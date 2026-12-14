@@ -108,25 +108,11 @@ struct RawYandexTrack {
     cover_uri: Option<String>,
     #[serde(default)]
     artists: Vec<RawYandexArtist>,
-    #[serde(default)]
-    albums: Vec<RawYandexAlbum>,
 }
 
 #[derive(Deserialize)]
 struct RawYandexArtist {
     name: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct RawYandexAlbum {
-    #[serde(rename = "coverUri")]
-    cover_uri: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct TracksByIdResponse {
-    #[serde(default)]
-    result: Vec<RawYandexTrack>,
 }
 
 /// Checks if the URL belongs to Yandex Music service
@@ -304,35 +290,59 @@ pub async fn search_yandex_tracks(
     Ok(filtered)
 }
 
-fn parse_raw_yandex_track(raw: RawYandexTrack) -> Option<YandexTrackInfo> {
-    let id = match &raw.id {
+fn parse_yandex_track_value(val: &serde_json::Value) -> Option<YandexTrackInfo> {
+    let id = match val.get("id")? {
         serde_json::Value::Number(n) => n.to_string(),
         serde_json::Value::String(s) if !s.is_empty() => s.clone(),
         _ => return None,
     };
-    let title = raw.title.filter(|t| !t.trim().is_empty())?;
-    let artists: Vec<String> = raw
-        .artists
-        .into_iter()
-        .filter_map(|a| a.name)
-        .filter(|n| !n.trim().is_empty())
-        .collect();
-    let cover_uri = raw
-        .cover_uri
+    let title = val
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .filter(|t| !t.trim().is_empty())?;
+    let version = val
+        .get("version")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .filter(|s| !s.trim().is_empty());
+    let duration_ms = val.get("durationMs").and_then(|v| v.as_u64());
+    let artists: Vec<String> = val
+        .get("artists")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|a| a.get("name").and_then(|n| n.as_str()))
+                .filter(|n| !n.trim().is_empty())
+                .map(|s| s.to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let cover_uri = val
+        .get("coverUri")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
         .filter(|c| !c.trim().is_empty())
         .or_else(|| {
-            raw.albums
-                .into_iter()
-                .filter_map(|a| a.cover_uri)
-                .find(|c| !c.trim().is_empty())
+            val.get("albums")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| {
+                    arr.iter().find_map(|a| {
+                        a.get("coverUri")
+                            .and_then(|c| c.as_str())
+                            .filter(|c| !c.trim().is_empty())
+                            .map(|s| s.to_string())
+                    })
+                })
         });
 
     Some(YandexTrackInfo {
         id,
         title,
-        version: raw.version,
+        version,
         artists,
-        duration_ms: raw.duration_ms,
+        duration_ms,
         cover_uri,
     })
 }
@@ -356,9 +366,9 @@ pub async fn fetch_track_metadata(track_id: &str, token: Option<&str>) -> Option
         return None;
     }
 
-    let parsed: TracksByIdResponse = resp.json().await.ok()?;
-    let raw = parsed.result.into_iter().next()?;
-    parse_raw_yandex_track(raw)
+    let val: serde_json::Value = resp.json().await.ok()?;
+    let first = val.pointer("/result/0")?;
+    parse_yandex_track_value(first)
 }
 
 pub fn extract_xml_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
@@ -835,11 +845,12 @@ mod tests {
                 "title": "Doggystyle",
                 "durationMs": 221100,
                 "artists": [{"name": "YUNG TRAPPA"}, {"name": "ЛСП"}],
+                "albums": [],
                 "albums": [{"id": 7668845, "coverUri": "avatars.yandex.net/get-music-content/1/2/%%"}]
             }]
         }"#;
-        let parsed: TracksByIdResponse = serde_json::from_str(json).unwrap();
-        let info = parse_raw_yandex_track(parsed.result.into_iter().next().unwrap()).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(json).unwrap();
+        let info = parse_yandex_track_value(parsed.pointer("/result/0").unwrap()).unwrap();
         assert_eq!(info.id, "53582341");
         assert_eq!(info.title, "Doggystyle");
         assert_eq!(info.artists, vec!["YUNG TRAPPA", "ЛСП"]);
